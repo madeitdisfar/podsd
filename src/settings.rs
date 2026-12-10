@@ -313,6 +313,29 @@ pub fn encode_control(
     }
 }
 
+/// Off Listening Mode turned off: Off leaves the cycle too, as on iOS. If one
+/// mode would be left, iOS adds Transparency to it, or Noise Cancellation
+/// when that one is Transparency. The cycle settings that change, none if Off
+/// wasn't in it.
+pub fn cycle_without_off(
+    current: &std::collections::BTreeMap<String, SettingValue>,
+) -> Vec<(&'static str, SettingValue)> {
+    let on = |k: &str| current.get(k) == Some(&SettingValue::Bool(true));
+    if !on("cycle-off") {
+        return Vec::new();
+    }
+    let mut changes = vec![("cycle-off", SettingValue::Bool(false))];
+    let left = ["cycle-transparency", "cycle-adaptive", "cycle-noise-cancellation"]
+        .iter()
+        .filter(|k| on(k))
+        .count() as u32;
+    if left < CYCLE_MIN {
+        let add = if on("cycle-transparency") { "cycle-noise-cancellation" } else { "cycle-transparency" };
+        changes.push((add, SettingValue::Bool(true)));
+    }
+    changes
+}
+
 /// What `reapplySettings` writes at connect: each control command holding a
 /// setting that was set here (`set`, as remembered), once, its other parts
 /// as set here or at their defaults
@@ -510,6 +533,39 @@ mod tests {
         assert!(got.contains(&("cycle-noise-cancellation", SettingValue::Bool(false))));
         // Plain control commands decode as before
         assert_eq!(decode_control(Id::ConversationDetectConfig, &[0x02]), [("conversation-awareness", SettingValue::Bool(false))]);
+    }
+
+    #[test]
+    fn turning_off_mode_off_takes_off_out_of_the_cycle() {
+        let b = SettingValue::Bool;
+        let with = |pairs: &[(&str, bool)]| -> std::collections::BTreeMap<String, SettingValue> {
+            pairs.iter().map(|(k, v)| (k.to_string(), b(*v))).collect()
+        };
+        // Off not in the cycle: nothing to do
+        assert!(cycle_without_off(&with(&[("cycle-off", false), ("cycle-transparency", true)])).is_empty());
+        // Off with two others: Off just goes
+        let got = cycle_without_off(&with(&[
+            ("cycle-off", true),
+            ("cycle-transparency", true),
+            ("cycle-adaptive", true),
+            ("cycle-noise-cancellation", false),
+        ]));
+        assert_eq!(got, [("cycle-off", b(false))]);
+        // Off and one other (the user's iOS tests): Transparency joins it,
+        // or Noise Cancellation when it's Transparency
+        let only = |mode: &str| {
+            let mut m = with(&[
+                ("cycle-off", true),
+                ("cycle-transparency", false),
+                ("cycle-adaptive", false),
+                ("cycle-noise-cancellation", false),
+            ]);
+            m.insert(mode.to_string(), b(true));
+            cycle_without_off(&m)
+        };
+        assert_eq!(only("cycle-adaptive"), [("cycle-off", b(false)), ("cycle-transparency", b(true))]);
+        assert_eq!(only("cycle-noise-cancellation"), [("cycle-off", b(false)), ("cycle-transparency", b(true))]);
+        assert_eq!(only("cycle-transparency"), [("cycle-off", b(false)), ("cycle-noise-cancellation", b(true))]);
     }
 
     #[test]

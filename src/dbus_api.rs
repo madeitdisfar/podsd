@@ -49,6 +49,34 @@ impl DeviceIface {
             .map_err(|e| fdo::Error::Failed(format!("Sending to the AirPods failed: {e}")))
     }
 
+    /// Off Listening Mode turned off: Off leaves the press-and-hold cycle too,
+    /// as on iOS (settings::cycle_without_off)
+    async fn drop_off_from_cycle(&self) -> fdo::Result<()> {
+        let mut current = self.st().await.settings;
+        let changes = settings::cycle_without_off(&current);
+        if changes.is_empty() {
+            return Ok(());
+        }
+        for (k, v) in &changes {
+            current.insert(k.to_string(), v.clone());
+        }
+        let byte = settings::encode_control(&current, "cycle-off", &SettingValue::Bool(false))
+            .map_err(fdo::Error::Failed)?;
+        info!("{}: Off leaves the listening mode cycle", self.address);
+        self.send(ControlCommandIdentifiers::ListeningModeConfigs, &byte).await?;
+        for (k, v) in &changes {
+            crate::utils::remember_setting(&self.address, k, v);
+        }
+        self.hub
+            .update(&self.address, |s| {
+                for (k, v) in changes {
+                    s.settings.insert(k.to_string(), v);
+                }
+            })
+            .await;
+        Ok(())
+    }
+
     async fn bluez_call(&self, method: &str) -> fdo::Result<()> {
         let path = self
             .hub
@@ -285,6 +313,7 @@ impl DeviceIface {
         {
             media.end_conversation("Conversation Awareness turned off").await;
         }
+        let off_disallowed = key == "allow-off-mode" && value == SettingValue::Bool(false);
         // The AirPods don't confirm settings, only listening mode changes (which
         // they may refuse, e.g. Off while it isn't allowed): take the rest as set.
         if def.via != Via::Control(ControlCommandIdentifiers::ListeningMode) {
@@ -296,6 +325,9 @@ impl DeviceIface {
                     s.settings.insert(key, value);
                 })
                 .await;
+        }
+        if off_disallowed {
+            self.drop_off_from_cycle().await?;
         }
         Ok(())
     }
