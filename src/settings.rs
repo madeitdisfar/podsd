@@ -15,12 +15,20 @@ use serde::{Deserialize, Serialize};
 
 /// Settings the AirPods take but never report, not even when connecting (seen
 /// on AirPods Pro 3). podsd remembers the last value set per pair; until one is
-/// set, the default here (None: unknown).
-pub const UNREPORTED: &[(&str, Option<bool>)] = &[
+/// set, the default here, as the byte the AirPods would report (None: unknown).
+pub const UNREPORTED: &[(&str, Option<u8>)] = &[
     ("allow-off-mode", None),
     // On from the factory
-    ("ear-detection", Some(true)),
+    ("ear-detection", Some(0x01)),
+    // Automatic from the factory
+    ("microphone", Some(0x00)),
 ];
+
+/// The default an unreported setting shows until one is set here
+pub fn unreported_default(key: &str) -> Option<SettingValue> {
+    let raw = UNREPORTED.iter().find(|(k, _)| *k == key)?.1?;
+    by_key(key)?.decode(&[raw])
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -77,6 +85,10 @@ pub const LISTENING_MODES: &[(u8, &str)] = &[
     (0x02, "noise-cancellation"),
 ];
 
+/// Which AirPod's microphone is used, in iOS's order (LibrePods: 01 is
+/// right, 02 left)
+const MIC_MODES: &[(u8, &str)] = &[(0x00, "automatic"), (0x02, "left"), (0x01, "right")];
+
 /// Recommended is the AirPods' own tuning; the bands apply only in Custom
 const EQ_MODES: &[(u8, &str)] = &[(0x01, "recommended"), (0x02, "custom")];
 
@@ -128,6 +140,13 @@ pub const SETTINGS: &[SettingDef] = &[
         via: Via::Control(Id::OneBudAncMode),
         kind: Kind::Bool,
         label: "Noise Cancellation with one AirPod",
+    },
+    // Setting it makes the AirPods drop the other devices
+    SettingDef {
+        key: "microphone",
+        via: Via::Control(Id::MicMode),
+        kind: Kind::Choice(MIC_MODES),
+        label: "Microphone",
     },
     SettingDef {
         key: "loud-sound-reduction",
@@ -344,6 +363,17 @@ mod tests {
         assert_eq!(att.decode(&[0x00]), Some(SettingValue::Bool(false)));
         // 02 means nothing over ATT
         assert_eq!(att.decode(&[0x02]), None);
+    }
+
+    #[test]
+    fn unreported_settings_have_their_factory_defaults() {
+        assert_eq!(unreported_default("ear-detection"), Some(SettingValue::Bool(true)));
+        assert_eq!(unreported_default("microphone"), Some(SettingValue::Str("automatic".into())));
+        assert_eq!(unreported_default("allow-off-mode"), None);
+        assert!(UNREPORTED.iter().all(|(k, _)| by_key(k).is_some()));
+        let mic = by_key("microphone").unwrap();
+        assert_eq!(mic.encode(&SettingValue::Str("left".into())).unwrap(), [0x02]);
+        assert_eq!(mic.encode(&SettingValue::Str("right".into())).unwrap(), [0x01]);
     }
 
     #[test]

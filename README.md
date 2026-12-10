@@ -24,7 +24,7 @@ PipeWire 1.6 + WirePlumber.
 | Battery: left, right, case, headset, charging | The case reports through a bud in it, or by itself while charging or just handled if it has its own radio (AirPods Pro 3; with `bleMonitor`); otherwise its last reading is kept, with its time |
 | Ear detection state | Per bud (primary / secondary): in ear, out of ear, in case |
 | Listening mode: Off, Transparency, Adaptive, Noise Cancellation | `ListeningModes` follows iOS: Off needs Off Listening Mode; with one bud in an ear, Adaptive and Noise Cancellation need Noise Cancellation with One AirPod |
-| Settings | Off Listening Mode, Noise Cancellation with One AirPod, Adaptive Audio level, Conversation Awareness, Personalized Volume, Loud Sound Reduction, Automatic Ear Detection, Pause Media When Falling Asleep, Press Speed, Press and Hold Duration, Volume Swipe and its wait, Equalizer. See [Settings](#settings) |
+| Settings | Off Listening Mode, Noise Cancellation with One AirPod, Adaptive Audio level, Conversation Awareness, Personalized Volume, Loud Sound Reduction, Automatic Ear Detection, Pause Media When Falling Asleep, Press Speed, Press and Hold Duration, Volume Swipe and its wait, Equalizer, Microphone. See [Settings](#settings) |
 | Name | Renames the AirPods (every device sees it); the BlueZ alias follows, dropping " - Find My" |
 | Connect, disconnect, forget | Through BlueZ; forgetting (here or in any Bluetooth settings) also deletes what podsd keeps about the pair |
 | Case opened nearby (`CaseOpen`) | From BLE adverts (`bleMonitor`, needs BlueZ's experimental mode); clients show a popup |
@@ -49,7 +49,6 @@ of working out its encoding.
 | **Audio & Routing** | |
 | Personalized Volume adjusting the volume here | The setting works (`personalized-volume`), and with it on the AirPods send Adaptive Volume messages (`0x4C`), which no project has decoded yet. On an iPhone the host seems to do the adjusting; podsd doesn't, so the volume here stays as set |
 | Spatial Audio, Personalized Spatial Audio | Head tracking stream not implemented |
-| Microphone (automatic / left / right) | Control command `0x01` (LibrePods: `00` automatic, `01` right, `02` left), never reported. Setting it from here made the AirPods drop the other device at once (the iPhone), which set it back to automatic on reconnecting; automatic needs no setting |
 | Charging Case Sounds | Untested. Control command `0x31` is named "In-Case Tone" (LibrePods' tables), never reported and never sent by any project; iOS seems to set it on the case itself, over the case's own radio, and only while the case is awake |
 | **Controls & Gestures** | |
 | Press and hold actions per bud (listening modes to cycle, Siri) | Control commands `0x16` and `0x1A` |
@@ -215,6 +214,7 @@ busctl --user call io.github.madeitdisfar.Podsd \
 | `eq-low`, `eq-mid`, `eq-high` | int 0–100 | the custom equalizer's bands, 50 flat; they apply only in `custom` |
 | `ear-detection` | bool | the AirPods' automatic ear detection |
 | `sleep-detection` | bool | pause media when falling asleep |
+| `microphone` | choice | `automatic`, `left`, `right`: which AirPod's microphone is used. Changing it makes the AirPods disconnect your other devices (they reconnect as usual) |
 | `volume-swipe` | bool | volume control by swiping the stem |
 | `volume-swipe-length` | choice | `default`, `longer`, `longest` |
 | `press-speed` | choice | `default`, `slower`, `slowest` |
@@ -222,10 +222,12 @@ busctl --user call io.github.madeitdisfar.Podsd \
 
 The AirPods report every setting when the control channel opens but don't confirm
 changes (only listening mode changes come back), so `SetSetting` updates `Settings` once
-the write is sent, as LibrePods' Android app does (over ATT, once the AirPods confirm it). Two settings are never reported at all
-on AirPods Pro 3, `allow-off-mode` and `ear-detection`: podsd remembers the last value
-set for each pair (`~/.local/share/podsd/remembered.json`) and shows that; until one is
-set, `ear-detection` is on (the factory setting) and `allow-off-mode` is missing.
+the write is sent, as LibrePods' Android app does (over ATT, once the AirPods confirm it). Three settings are never reported at all
+on AirPods Pro 3, `allow-off-mode`, `ear-detection` and `microphone`: podsd remembers the
+last value set for each pair (`~/.local/share/podsd/remembered.json`) and shows that; until
+one is set, `ear-detection` is on and `microphone` is `automatic` (the factory settings),
+and `allow-off-mode` is missing. A change made on another device doesn't show here, and an
+iPhone seems to apply its own microphone setting when it connects.
 `loud-sound-reduction` isn't an AACP control command: the AirPods keep it on a second
 channel, ATT (L2CAP PSM 31), which they open only to a host with Apple's Device ID
 (see [Switching between devices](#switching-between-devices)). podsd reads it when the

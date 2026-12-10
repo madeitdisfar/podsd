@@ -140,11 +140,11 @@ pub async fn start(hub: Hub, address: String) -> Option<Session> {
     hub.update(&address, |s| {
         s.ready = true;
         s.reconnecting = false;
-        for (key, default) in settings::UNREPORTED {
+        for (key, _) in settings::UNREPORTED {
             let value = remembered
                 .get(*key)
                 .cloned()
-                .or(default.map(settings::SettingValue::Bool));
+                .or_else(|| settings::unreported_default(key));
             if let Some(value) = value {
                 s.settings.entry(key.to_string()).or_insert(value);
             }
