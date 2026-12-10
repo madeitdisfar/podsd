@@ -39,6 +39,10 @@ pub struct Config {
     /// CaseOpen counts only adverts at least this strong (dBm): a case nearby,
     /// not one across the room.
     pub case_open_rssi: i16,
+    /// At each connect, write back the settings the AirPods never report
+    /// that were set here (an Apple device writes its own when it connects).
+    /// Not the microphone.
+    pub reapply_settings: bool,
 }
 
 impl Default for Config {
@@ -55,6 +59,7 @@ impl Default for Config {
             ble_monitor: true,
             auto_connect: false,
             case_open_rssi: -70,
+            reapply_settings: false,
         }
     }
 }

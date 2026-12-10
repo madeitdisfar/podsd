@@ -24,7 +24,7 @@ PipeWire 1.6 + WirePlumber.
 | Battery: left, right, case, headset, charging | The case reports through a bud in it, or by itself while charging or just handled if it has its own radio (AirPods Pro 3; with `bleMonitor`); otherwise its last reading is kept, with its time |
 | Ear detection state | Per bud (primary / secondary): in ear, out of ear, in case |
 | Listening mode: Off, Transparency, Adaptive, Noise Cancellation | `ListeningModes` follows iOS: Off needs Off Listening Mode; with one bud in an ear, Adaptive and Noise Cancellation need Noise Cancellation with One AirPod |
-| Settings | Off Listening Mode, Noise Cancellation with One AirPod, Adaptive Audio level, Conversation Awareness, Personalized Volume, Loud Sound Reduction, Automatic Ear Detection, Pause Media When Falling Asleep, Press Speed, Press and Hold Duration, Volume Swipe and its wait, Equalizer, Microphone. See [Settings](#settings) |
+| Settings | Off Listening Mode, Noise Cancellation with One AirPod, Adaptive Audio level, Conversation Awareness, Personalized Volume, Loud Sound Reduction, Automatic Ear Detection, Pause Media When Falling Asleep, Press Speed, Press and Hold Duration, Volume Swipe and its wait, Equalizer, Microphone, the listening modes press and hold cycles through. See [Settings](#settings) |
 | Name | Renames the AirPods (every device sees it); the BlueZ alias follows, dropping " - Find My" |
 | Connect, disconnect, forget | Through BlueZ; forgetting (here or in any Bluetooth settings) also deletes what podsd keeps about the pair |
 | Case opened nearby (`CaseOpen`) | From BLE adverts (`bleMonitor`, needs BlueZ's experimental mode); clients show a popup |
@@ -51,7 +51,7 @@ of working out its encoding.
 | Spatial Audio, Personalized Spatial Audio | Head tracking stream not implemented |
 | Charging Case Sounds | Untested. Control command `0x31` is named "In-Case Tone" (LibrePods' tables), never reported and never sent by any project; iOS seems to set it on the case itself, over the case's own radio, and only while the case is awake |
 | **Controls & Gestures** | |
-| Press and hold actions per bud (listening modes to cycle, Siri) | Control commands `0x16` and `0x1A` |
+| Press and hold action per bud (Listening Mode or Siri) | Control command `0x16` ("Click and Hold" in LibrePods' dissector): writing it from here changed nothing, and the AirPods use each Apple device's own choice. Siri has no counterpart here. The modes to cycle work (see Settings) |
 | Call controls (answer, mute, end) | Control command `0x24` (reported) |
 | Head Gestures | Needs the head tracking stream |
 | Camera Remote | iOS only |
@@ -204,33 +204,41 @@ busctl --user call io.github.madeitdisfar.Podsd \
 
 ### Settings
 
-| Key | Type | |
-|---|---|---|
-| `listening-mode` | choice | also the `ListeningMode` property |
-| `allow-off-mode` | bool | offer Off among the listening modes |
-| `conversation-awareness` | bool | |
-| `personalized-volume` | bool | the AirPods' setting; podsd doesn't adjust the volume from it yet (see Not available) |
-| `adaptive-audio-level` | int 0–100 | the raw value the AirPods report (50 by default) |
-| `one-bud-anc` | bool | noise cancellation with one AirPod |
-| `loud-sound-reduction` | bool | over ATT (see below): needs Apple's Device ID |
-| `eq` | choice | `recommended` (the AirPods' own tuning) or `custom` |
-| `eq-low`, `eq-mid`, `eq-high` | int 0–100 | the custom equalizer's bands, 50 flat; they apply only in `custom` |
-| `ear-detection` | bool | the AirPods' automatic ear detection |
-| `sleep-detection` | bool | pause media when falling asleep |
-| `microphone` | choice | `automatic`, `left`, `right`: which AirPod's microphone is used. Changing it makes the AirPods disconnect your other devices (they reconnect as usual) |
-| `volume-swipe` | bool | volume control by swiping the stem |
-| `volume-swipe-length` | choice | `default`, `longer`, `longest` |
-| `press-speed` | choice | `default`, `slower`, `slowest` |
-| `press-hold-duration` | choice | `default`, `shorter`, `shortest` (as iOS names them) |
+| Key | Type | Known by podsd | |
+|---|---|---|---|
+| `listening-mode` | choice | reported | also the `ListeningMode` property |
+| `allow-off-mode` | bool | set here | offer Off among the listening modes |
+| `conversation-awareness` | bool | reported | |
+| `personalized-volume` | bool | reported | the AirPods' setting; podsd doesn't adjust the volume from it yet (see Not available) |
+| `adaptive-audio-level` | int 0–100 | reported | the raw value the AirPods report (50 by default) |
+| `one-bud-anc` | bool | reported | noise cancellation with one AirPod |
+| `loud-sound-reduction` | bool | read | over ATT (see below): needs Apple's Device ID |
+| `eq` | choice | reported, live | `recommended` (the AirPods' own tuning) or `custom` |
+| `eq-low`, `eq-mid`, `eq-high` | int 0–100 | reported, live | the custom equalizer's bands, 50 flat; they apply only in `custom` |
+| `ear-detection` | bool | set here | the AirPods' automatic ear detection |
+| `sleep-detection` | bool | reported | pause media when falling asleep |
+| `microphone` | choice | set here | `automatic`, `left`, `right`: which AirPod's microphone is used. Changing it makes the AirPods disconnect your other devices (they reconnect as usual) |
+| `cycle-off`, `cycle-transparency`, `cycle-adaptive`, `cycle-noise-cancellation` | bool | set here | the listening modes pressing and holding a stem cycles through; at least two |
+| `volume-swipe` | bool | reported | volume control by swiping the stem |
+| `volume-swipe-length` | choice | reported | `default`, `longer`, `longest` |
+| `press-speed` | choice | reported | `default`, `slower`, `slowest` |
+| `press-hold-duration` | choice | reported | `default`, `shorter`, `shortest` (as iOS names them) |
 
-The AirPods report every setting when the control channel opens but don't confirm
-changes (only listening mode changes come back), so `SetSetting` updates `Settings` once
-the write is sent, as LibrePods' Android app does (over ATT, once the AirPods confirm it). Three settings are never reported at all
-on AirPods Pro 3, `allow-off-mode`, `ear-detection` and `microphone`: podsd remembers the
-last value set for each pair (`~/.local/share/podsd/remembered.json`) and shows that; until
-one is set, `ear-detection` is on and `microphone` is `automatic` (the factory settings),
-and `allow-off-mode` is missing. A change made on another device doesn't show here, and an
-iPhone seems to apply its own microphone setting when it connects.
+How podsd knows each value:
+
+- **reported**: the AirPods report it when the control channel opens. They don't confirm a
+  change (only listening mode changes come back), so `SetSetting` updates `Settings` once the
+  write is sent, as LibrePods' Android app does.
+- **reported, live**: also reported whenever another device changes it.
+- **read**: podsd asks for it, at connect and on `Refresh()`.
+- **set here**: never reported (AirPods Pro 3). podsd shows the value last set from this
+  computer (`~/.local/share/podsd/remembered.json`), or until then the factory setting
+  (`ear-detection` on, `microphone` `automatic`, the cycle Transparency and Noise
+  Cancellation; `allow-off-mode` missing). Apple devices keep these settings themselves and
+  write theirs to the AirPods whenever they connect, reconnects included, so a value set here
+  lasts until then. `reapplySettings` (see Config) writes the values set here back at each
+  connect, except `microphone`.
+
 `loud-sound-reduction` isn't an AACP control command: the AirPods keep it on a second
 channel, ATT (L2CAP PSM 31), which they open only to a host with Apple's Device ID
 (see [Switching between devices](#switching-between-devices)). podsd reads it when the
@@ -303,7 +311,8 @@ Every key is optional:
   "restartWireplumber": false,
   "bleMonitor": true,
   "autoConnect": false,
-  "caseOpenRssi": -70
+  "caseOpenRssi": -70,
+  "reapplySettings": false
 }
 ```
 
@@ -320,6 +329,7 @@ Every key is optional:
 | `bleMonitor` | watch the AirPods' BLE adverts: `CaseOpen`, the case's battery, battery while connected elsewhere. Needs `Experimental = true` under `[General]` in `/etc/bluetooth/main.conf` (then `systemctl restart bluetooth`); BlueZ filters for Apple's adverts, so nothing scans actively. Without it, nothing happens |
 | `autoConnect` | with `bleMonitor`: connect by itself when the lid opens, while the AirPods are free or, with Apple's Device ID, also next to another device that has them (off: clients offer Connect) |
 | `caseOpenRssi` | `CaseOpen` only for adverts at least this strong (dBm), so a case across the room doesn't count |
+| `reapplySettings` | write the settings set here ("set here" in [Settings](#settings), not `microphone`) back at each connect, as an Apple device does with its own; off: they last until another device connects |
 
 Known AirPods and their BLE keys are kept in `~/.local/share/podsd/devices.json` (mode 0600:
 the keys identify the AirPods and decrypt their adverts), next to `remembered.json` (the

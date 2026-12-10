@@ -244,6 +244,12 @@ impl DeviceIface {
         info!("{}: {} -> {:?}", self.address, key, value);
         match def.via {
             Via::Control(id) => self.send(id, &raw).await?,
+            // One mode of the cycle: the whole byte goes
+            Via::ControlBit(id, _) => {
+                let value = settings::encode_control(&self.st().await.settings, &key, &value)
+                    .map_err(fdo::Error::Failed)?;
+                self.send(id, &value).await?
+            }
             // ATT confirms the write: an error here is the AirPods refusing it
             Via::Att(handle) => {
                 let att = match self.hub.att(&self.address).await {

@@ -22,7 +22,16 @@ pub const UNREPORTED: &[(&str, Option<u8>)] = &[
     ("ear-detection", Some(0x01)),
     // Automatic from the factory
     ("microphone", Some(0x00)),
+    // The whole byte: Transparency and Noise Cancellation
+    ("cycle-off", Some(0x06)),
+    ("cycle-transparency", Some(0x06)),
+    ("cycle-adaptive", Some(0x06)),
+    ("cycle-noise-cancellation", Some(0x06)),
 ];
+
+/// Not written back by `reapplySettings`: a microphone change disconnects the
+/// other devices, which write their own back as they reconnect
+const NOT_REAPPLIED: &[&str] = &["microphone"];
 
 /// The default an unreported setting shows until one is set here
 pub fn unreported_default(key: &str) -> Option<SettingValue> {
@@ -59,7 +68,13 @@ pub enum Via {
     /// (`0x63`: mode, low, mid, high) and report on every change, from any
     /// device. Writing one part sends all four.
     Eq(EqPart),
+    /// One bit of a control command's byte (the listening modes press and
+    /// hold cycles through). Writing one sends the whole byte.
+    ControlBit(Id, u8),
 }
+
+/// Press and hold cycles through at least this many listening modes (iOS)
+const CYCLE_MIN: u32 = 2;
 
 /// The custom equalizer's parts, in the message's order
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -203,6 +218,32 @@ pub const SETTINGS: &[SettingDef] = &[
         kind: Kind::Choice(SWIPE_LENGTHS),
         label: "Volume swipe length",
     },
+    // 0x1A bits (LibrePods): 01 Off, 02 Noise Cancellation, 04
+    // Transparency, 08 Adaptive
+    SettingDef {
+        key: "cycle-off",
+        via: Via::ControlBit(Id::ListeningModeConfigs, 0x01),
+        kind: Kind::Bool,
+        label: "Press and hold cycles: Off",
+    },
+    SettingDef {
+        key: "cycle-transparency",
+        via: Via::ControlBit(Id::ListeningModeConfigs, 0x04),
+        kind: Kind::Bool,
+        label: "Press and hold cycles: Transparency",
+    },
+    SettingDef {
+        key: "cycle-adaptive",
+        via: Via::ControlBit(Id::ListeningModeConfigs, 0x08),
+        kind: Kind::Bool,
+        label: "Press and hold cycles: Adaptive",
+    },
+    SettingDef {
+        key: "cycle-noise-cancellation",
+        via: Via::ControlBit(Id::ListeningModeConfigs, 0x02),
+        kind: Kind::Bool,
+        label: "Press and hold cycles: Noise Cancellation",
+    },
     SettingDef {
         key: "press-speed",
         via: Via::Control(Id::DoubleClickInterval),
@@ -221,8 +262,81 @@ pub fn by_key(key: &str) -> Option<&'static SettingDef> {
     SETTINGS.iter().find(|d| d.key == key)
 }
 
-pub fn by_id(id: Id) -> Option<&'static SettingDef> {
-    SETTINGS.iter().find(|d| d.via == Via::Control(id))
+/// A control command's value (as reported) as the settings it holds
+pub fn decode_control(id: Id, value: &[u8]) -> Vec<(&'static str, SettingValue)> {
+    SETTINGS
+        .iter()
+        .filter_map(|d| {
+            let v = match d.via {
+                Via::Control(i) | Via::ControlBit(i, _) if i == id => d.decode(value),
+                _ => None,
+            }?;
+            Some((d.key, v))
+        })
+        .collect()
+}
+
+/// The control command's value to send with `key` set to `value`, the other
+/// settings it holds as `current` has them
+pub fn encode_control(
+    current: &std::collections::BTreeMap<String, SettingValue>,
+    key: &str,
+    value: &SettingValue,
+) -> Result<Vec<u8>, String> {
+    let def = by_key(key).ok_or_else(|| format!("Unknown setting {key:?}"))?;
+    let get = |d: &SettingDef| -> Result<SettingValue, String> {
+        if d.key == key {
+            Ok(value.clone())
+        } else {
+            current.get(d.key).cloned().ok_or_else(|| format!("{key}: {} isn't known yet", d.key))
+        }
+    };
+    match def.via {
+        Via::Control(_) => def.encode(value),
+        Via::ControlBit(id, _) => {
+            def.encode(value)?;
+            let mut byte = 0u8;
+            for d in SETTINGS {
+                if let Via::ControlBit(i, mask) = d.via
+                    && i == id
+                    && get(d)? == SettingValue::Bool(true)
+                {
+                    byte |= mask;
+                }
+            }
+            if id == Id::ListeningModeConfigs && byte.count_ones() < CYCLE_MIN {
+                return Err(format!("{key}: press and hold needs at least {CYCLE_MIN} listening modes to cycle"));
+            }
+            Ok(vec![byte])
+        }
+        _ => Err(format!("{key} isn't a control command")),
+    }
+}
+
+/// What `reapplySettings` writes at connect: each control command holding a
+/// setting that was set here (`set`, as remembered), once, its other parts
+/// as set here or at their defaults
+pub fn reapply(set: &std::collections::HashMap<String, SettingValue>) -> Vec<(Id, Vec<u8>)> {
+    let current: std::collections::BTreeMap<String, SettingValue> = UNREPORTED
+        .iter()
+        .filter_map(|(k, _)| Some((k.to_string(), set.get(*k).cloned().or_else(|| unreported_default(k))?)))
+        .collect();
+    let mut out: Vec<(Id, Vec<u8>)> = Vec::new();
+    for (key, _) in UNREPORTED {
+        let (Some(value), Some(def)) = (set.get(*key), by_key(key)) else {
+            continue;
+        };
+        let (Via::Control(id) | Via::ControlBit(id, _)) = def.via else {
+            continue;
+        };
+        if NOT_REAPPLIED.contains(key) || out.iter().any(|(i, _)| *i == id) {
+            continue;
+        }
+        if let Ok(bytes) = encode_control(&current, key, value) {
+            out.push((id, bytes));
+        }
+    }
+    out
 }
 
 /// The settings podsd reads over ATT
@@ -281,6 +395,9 @@ impl SettingDef {
     /// The value the AirPods reported.
     pub fn decode(&self, raw: &[u8]) -> Option<SettingValue> {
         let first = *raw.first()?;
+        if let Via::ControlBit(_, mask) = self.via {
+            return Some(SettingValue::Bool(first & mask != 0));
+        }
         let (on, off) = self.bool_bytes();
         match self.kind {
             Kind::Bool if first == on => Some(SettingValue::Bool(true)),
@@ -377,6 +494,42 @@ mod tests {
     }
 
     #[test]
+    fn the_cycle_is_one_byte() {
+        let current: std::collections::BTreeMap<String, SettingValue> = SETTINGS
+            .iter()
+            .filter_map(|d| Some((d.key.to_string(), unreported_default(d.key)?)))
+            .collect();
+        assert_eq!(current["cycle-transparency"], SettingValue::Bool(true));
+        assert_eq!(current["cycle-adaptive"], SettingValue::Bool(false));
+        // Adaptive added: 02 | 04 | 08
+        assert_eq!(encode_control(&current, "cycle-adaptive", &SettingValue::Bool(true)), Ok(vec![0x0e]));
+        // One left is too few
+        assert!(encode_control(&current, "cycle-transparency", &SettingValue::Bool(false)).is_err());
+        let got = decode_control(Id::ListeningModeConfigs, &[0x09]);
+        assert!(got.contains(&("cycle-off", SettingValue::Bool(true))));
+        assert!(got.contains(&("cycle-noise-cancellation", SettingValue::Bool(false))));
+        // Plain control commands decode as before
+        assert_eq!(decode_control(Id::ConversationDetectConfig, &[0x02]), [("conversation-awareness", SettingValue::Bool(false))]);
+    }
+
+    #[test]
+    fn reapplying_writes_what_was_set_here() {
+        let set = |pairs: &[(&str, SettingValue)]| pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        // Nothing set here: nothing written
+        assert!(reapply(&set(&[])).is_empty());
+        // Two cycle settings: one write of the whole byte (Off and Adaptive
+        // added to the defaults, Transparency and Noise Cancellation)
+        let got = reapply(&set(&[
+            ("cycle-adaptive", SettingValue::Bool(true)),
+            ("cycle-off", SettingValue::Bool(true)),
+            ("allow-off-mode", SettingValue::Bool(true)),
+        ]));
+        assert_eq!(got, [(Id::AllowOffOption, vec![0x01]), (Id::ListeningModeConfigs, vec![0x0f])]);
+        // Never the microphone
+        assert!(reapply(&set(&[("microphone", SettingValue::Str("left".into()))])).is_empty());
+    }
+
+    #[test]
     fn the_equalizer_is_one_message() {
         // As the AirPods report it: Custom, low 92, mid 50, high 40
         let got = decode_eq([0x02, 0x5c, 0x32, 0x28]);
@@ -404,6 +557,5 @@ mod tests {
     fn only_att_settings_are_read_over_att() {
         let keys: Vec<_> = over_att().map(|(d, _)| d.key).collect();
         assert_eq!(keys, ["loud-sound-reduction"]);
-        assert!(by_id(Id::ConversationDetectConfig).is_some());
     }
 }

@@ -434,12 +434,10 @@ async fn handle_event(
         AACPEvent::ControlCommand(status) => {
             let owns = (status.identifier == ControlCommandIdentifiers::OwnsConnection)
                 .then(|| status.value.first().copied().unwrap_or(0) != 0);
-            let def = settings::by_id(status.identifier);
+            let reported = settings::decode_control(status.identifier, &status.value);
             hub.update(address, |s| {
-                if let Some(def) = def
-                    && let Some(value) = def.decode(&status.value)
-                {
-                    s.settings.insert(def.key.to_string(), value);
+                for (key, value) in reported {
+                    s.settings.insert(key.to_string(), value);
                 }
                 if status.identifier == ControlCommandIdentifiers::ListeningMode {
                     s.listening_mode = status
@@ -524,6 +522,16 @@ async fn handle_event(
             }
             // The keys request is lost the same way (seen on a first connect
             // after pairing)
+            // As an Apple device does when it connects
+            if config.reapply_settings {
+                let set = crate::utils::load_remembered().remove(address).unwrap_or_default();
+                for (id, value) in settings::reapply(&set) {
+                    info!("{}: re-applying {:?} {} (set here)", address, id, hex::encode(&value));
+                    if let Err(e) = aacp.send_control_command(id, &value).await {
+                        warn!("{}: re-applying {:?} failed: {}", address, id, e);
+                    }
+                }
+            }
             if !has_keys(address) {
                 info!("{}: no BLE keys yet; asking again", address);
                 if let Err(e) = aacp
