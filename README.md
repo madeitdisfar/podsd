@@ -377,4 +377,7 @@ Found by running it against AirPods Pro 3 and reading the code:
 
 ## License
 
-GPL-3.0-or-later, like LibrePods (see [LICENSE](LICENSE)).
+GPL-3.0-or-later (see [LICENSE](LICENSE)).
+
+AirPods, AirPods Pro, AirPods Max, iPhone, iPad, Mac, iOS, Siri and Find My are trademarks of
+Apple Inc. podsd is an independent project, not affiliated with or endorsed by Apple Inc.
