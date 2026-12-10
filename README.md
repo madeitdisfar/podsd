@@ -77,9 +77,12 @@ BlueZ, before or after installing: podsd picks them up either way. Pair once the
 "<name> - Find My" (the name they give over classic Bluetooth): found only by their Bluetooth
 LE advert (the name without it), BlueZ pairs over LE, and that times out.
 
-`install.sh` also enables BlueZ's `mpris-proxy` (bluez-utils), which tells the AirPods what's
-playing here over AVRCP and passes their commands to the media player. Without it the AirPods
-send "play" for every stem press: double and triple press (next / previous track) do nothing.
+`install.sh` also enables BlueZ's `mpris-proxy` (bluez-utils), which tells the AirPods whether
+something is playing here (over AVRCP) and passes their commands to the media player. The
+AirPods skip tracks on a double or triple press only while they know something is playing;
+otherwise any press means "play". So without `mpris-proxy` they act on whatever state they
+last heard, often none, and every press just resumes or pauses. While paused, any press
+resumes, as on an iPhone.
 
 ```sh
 ./install.sh             # build, install to ~/.local/bin, enable the user service
