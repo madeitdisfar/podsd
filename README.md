@@ -40,8 +40,8 @@ Rows marked "LibrePods' logic" work but haven't been re-tested in every case her
 
 ### Not available
 
-Grouped as iOS's AirPods settings group them. "Control command" means the AirPods
-already report the setting over AACP (podsd sees the value), so adding it is mostly a matter
+Grouped as iOS's AirPods settings group them. "Control command" is the AACP command that holds
+the setting; "(reported)" means the AirPods report its value, so adding it is mostly a matter
 of working out its encoding.
 
 | Feature | Notes |
@@ -51,7 +51,7 @@ of working out its encoding.
 | Spatial Audio, Personalized Spatial Audio | Head tracking stream not implemented |
 | Charging Case Sounds | Untested. Control command `0x31` is named "In-Case Tone" (LibrePods' tables), never reported and never sent by any project; iOS seems to set it on the case itself, over the case's own radio, and only while the case is awake |
 | **Controls & Gestures** | |
-| Press and hold action per bud (Listening Mode or Siri) | Control command `0x16` ("Click and Hold" in LibrePods' dissector): writing it from here changed nothing, and the AirPods use each Apple device's own choice. Siri has no counterpart here. The modes to cycle work (see Settings) |
+| Press and hold action per bud (Listening Mode or Siri) | Control command `0x16` ("Click and Hold" in the apple-wireshark dissector): writing it from here changed nothing, and the AirPods use each Apple device's own choice. Siri has no counterpart here. The modes to cycle work (see Settings) |
 | Call controls (answer, mute, end) | Control command `0x24` (reported) |
 | Head Gestures | Needs the head tracking stream |
 | Camera Remote | iOS only |
@@ -165,7 +165,7 @@ Session bus, service `io.github.madeitdisfar.Podsd`.
 | `OtherDevice` | s | the other device sharing the AirPods, `""` when none. `iPhone`, `iPad` or `Mac` only when that device says what it is (smart routing messages); when it does not, it shows as `another device`. `MovedTo`'s name is the same |
 | `OwnsAudio` | b | this computer has the AirPods' audio (not the phone) |
 | `Reconnecting` | b | the AirPods let this computer go while another device had the audio (they do when the main bud leaves an ear) and podsd is connecting again, a few seconds; set in the same change that ends `Ready`, so a shell can keep showing the AirPods as they were. Clears once they're ready again or podsd gives up |
-| `Settings` | a{sv} | every setting the AirPods reported, by key |
+| `Settings` | a{sv} | every setting podsd knows, by key (how it knows each: [Settings](#settings)) |
 
 Methods, which return once the request is sent; the new value arrives as a property change
 when the AirPods apply it:
@@ -185,8 +185,9 @@ Signal `MovedTo(s name, b reversed)`: another device took the AirPods; `reversed
 user moved them back from this computer ("Move back" on its notice). Clients show a notice
 with Move back (`MoveHere`).
 
-Signal `StemPress(s press, s bud)`: press `single`/`double`/`triple`/`long`, bud
-`left`/`right`. The AirPods report presses only when asked to (`stemControl` in the config).
+Signal `StemPress(s press, s bud)`: press `double`/`triple` (`single`/`long` are defined but
+not asked for), bud `left`/`right`. The AirPods report presses only when asked to
+(`stemControl` in the config).
 
 Signal `ConversationVolume(u ms)`: podsd is about to change the volume for Conversation
 Awareness, over the next `ms` milliseconds (`0`: at once). It comes 30 ms before the change,
