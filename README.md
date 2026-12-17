@@ -336,7 +336,9 @@ Known AirPods and their BLE keys are kept in `~/.local/share/podsd/devices.json`
 the keys identify the AirPods and decrypt their adverts), next to `remembered.json` (the
 settings the AirPods never report) and `case-battery.json` (the case's last reading). When
 a pair is unpaired, from `podsctl forget`, any Bluetooth settings or `bluetoothctl remove`,
-podsd deletes its entries, at once or at its next start. Paired again, it gets the keys anew.
+podsd deletes its entries 3 s later, or at its next start. (BlueZ also removes every device as
+it stops or restarts, so podsd forgets a pair only if BlueZ is still running, with its adapter,
+and no longer has it paired.) Paired again, it gets the keys anew.
 
 ## Changes from LibrePods' `linux/rust`
 

@@ -291,6 +291,58 @@ async fn log_disconnect_reasons(hub: Hub) {
     }
 }
 
+/// How long after BlueZ removes a device podsd looks again
+const UNPAIR_CHECK: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// BlueZ removing a device (or its Paired turning false) is an unpairing only
+/// if BlueZ is still there, with the device's adapter: as bluetoothd exits
+/// (a shutdown, a restart) it removes every device too, and whether that
+/// reaches podsd depends on timing. So look again a moment later, and
+/// forget the pair only if it's really gone.
+fn forget_if_unpaired(hub: &Hub, path: &str, address: String) {
+    let hub = hub.clone();
+    let path = path.to_string();
+    tokio::spawn(async move {
+        // Other devices (a keyboard, a speaker) aren't podsd's business
+        if !hub.has_device(&address).await && !utils::stored_addresses().contains(&address) {
+            return;
+        }
+        tokio::time::sleep(UNPAIR_CHECK).await;
+        let system = hub.system();
+        // Asking a BlueZ that's gone would start it again (D-Bus activation)
+        let running = match zbus::fdo::DBusProxy::new(system).await {
+            Ok(dbus) => match zbus::names::BusName::try_from("org.bluez") {
+                Ok(name) => dbus.name_has_owner(name).await.unwrap_or(false),
+                Err(_) => false,
+            },
+            Err(_) => false,
+        };
+        let objects = match running {
+            true => bluez_objects(system).await.ok(),
+            false => None,
+        };
+        let Some(objects) = objects else {
+            info!("{}: BlueZ went away, not an unpairing; kept", address);
+            return;
+        };
+        let ifaces_of = |p: &str| objects.iter().find(|(op, _)| op.as_str() == p).map(|(_, ifaces)| ifaces);
+        let has = |p: &str, iface: &str| ifaces_of(p).is_some_and(|ifaces| ifaces.keys().any(|n| n.as_str() == iface));
+        let adapter = path.rsplit_once('/').map(|(a, _)| a).unwrap_or_default();
+        if !has(adapter, "org.bluez.Adapter1") {
+            info!("{}: its adapter went away, not an unpairing; kept", address);
+            return;
+        }
+        let paired = ifaces_of(&path)
+            .and_then(|ifaces| ifaces.iter().find(|(n, _)| n.as_str() == "org.bluez.Device1"))
+            .and_then(|(_, props)| prop_bool(props, "Paired"));
+        if paired == Some(true) {
+            info!("{}: BlueZ removed it but has it paired again (restarted?); kept", address);
+            return;
+        }
+        hub.forget(&address).await;
+    });
+}
+
 /// Follows BlueZ: AirPods connecting and disconnecting, newly paired ones, and
 /// unpaired ones (removed, or no longer Paired), which podsd forgets.
 async fn watch_bluez(hub: Hub) {
@@ -331,7 +383,7 @@ async fn watch_bluez_inner(hub: &Hub) -> zbus::Result<()> {
                 && ifaces.iter().any(|i| i == "org.bluez.Device1")
                 && let Some(address) = address_of(path.as_str())
             {
-                hub.forget(&address).await;
+                forget_if_unpaired(hub, path.as_str(), address);
             }
             continue;
         }
@@ -345,7 +397,7 @@ async fn watch_bluez_inner(hub: &Hub) -> zbus::Result<()> {
         if prop_bool(&changed, "Paired") == Some(false)
             && let Some(address) = address_of(path.as_str())
         {
-            hub.forget(&address).await;
+            forget_if_unpaired(hub, path.as_str(), address);
             continue;
         }
         let connected = prop_bool(&changed, "Connected");
