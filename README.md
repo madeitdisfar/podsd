@@ -275,7 +275,8 @@ and `podsctl headtracking` prints the same stream.
 - `yaw`, `pitch`, `roll`: degrees from straight ahead, in the head's own frame. Yaw: left
   positive; pitch: up positive; roll: toward the right shoulder positive. `quat` is the same
   turn as a quaternion (w, x, y, z); `gyro` the turn rate in °/s; `state` `still`,
-  `small-motion` or `moving`; `t` milliseconds since the stream started.
+  `small-motion` or `moving` (another value as its raw byte, e.g. `0x02`); `t` milliseconds
+  since the stream started.
 - Straight ahead is where the head is when the stream starts; `CenterHeadTracking()` (or
   `podsctl headtracking --center`) sets it again.
 - `rate` caps the samples a client gets; clients with different rates share one stream.
@@ -298,6 +299,11 @@ curves and centers the motion. To use the AirPods with it:
 1. In opentrack, set the input to "UDP over network" (port 4242), pick an output, and start it.
 2. With this computer playing (it needs the audio), run `podsctl headtracking --opentrack`
    (or `--opentrack HOST:PORT`).
+
+When the game itself listens on UDP 4242 for opentrack's UDP output (as some mods do), give
+opentrack's input another port, e.g. 4243, set its output to UDP 127.0.0.1:4242, and run
+`podsctl headtracking --opentrack 127.0.0.1:4243`. Pointing podsctl straight at the game
+works too, without opentrack's smoothing.
 
 podsctl sends each sample as opentrack's 6 doubles (position 0, 0, 0: the AirPods give
 rotation only; then yaw, pitch, roll in opentrack's directions: yaw and roll are the other way
