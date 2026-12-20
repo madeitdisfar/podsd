@@ -60,6 +60,9 @@ pub struct DeviceState {
     /// "in-ear", "out-of-ear", "in-case", "disconnected" or "" (unknown).
     pub ear_primary: String,
     pub ear_secondary: String,
+    /// The main (primary) AirPod: "left", "right" or "" (unknown, or AirPods
+    /// Max): the first bud in the AirPods' battery report
+    pub primary_bud: String,
     pub listening_mode: String,
     /// This computer owns the AirPods' audio (vs. another device such as a phone).
     pub owns_audio: bool,
@@ -181,6 +184,7 @@ impl DeviceState {
         self.owns_audio = false;
         self.other_device.clear();
         self.head_tracking = false;
+        self.primary_bud.clear();
         self.settings.clear();
     }
 
@@ -207,6 +211,7 @@ impl DeviceState {
             ("BatterySource", Prop::S(self.battery_source.clone())),
             ("EarPrimary", Prop::S(self.ear_primary.clone())),
             ("EarSecondary", Prop::S(self.ear_secondary.clone())),
+            ("PrimaryBud", Prop::S(self.primary_bud.clone())),
             ("InEar", Prop::B(self.in_ear())),
             ("ListeningMode", Prop::S(self.listening_mode.clone())),
             ("ListeningModes", Prop::Strs(self.listening_modes())),

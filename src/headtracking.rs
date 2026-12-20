@@ -24,6 +24,16 @@ use std::sync::{Arc, Mutex};
 pub const DEVMOTION: u8 = 16;
 /// What podsd asks for: a sample every 10 ms
 const INTERVAL_US: u32 = 10_000;
+/// The ear sensor reports the main AirPod out about 1.2 s after it starts
+/// moving (12-20): the head's pose is taken from this long before the report
+const EAR_LAG: std::time::Duration = std::time::Duration::from_millis(1600);
+/// Poses kept for that
+const HISTORY: std::time::Duration = std::time::Duration::from_secs(3);
+/// With the main AirPod out and no new one announced in this long, the same
+/// one is back: its samples go on
+const FROZEN_MAX: std::time::Duration = std::time::Duration::from_secs(4);
+/// How long the audio may be away before a stream counts as ended
+const AUDIO_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 /// Undelivered output kept per client; beyond it, samples are skipped
 const OUT_CAP: usize = 64 * 1024;
 
@@ -53,6 +63,12 @@ pub struct Sample {
     pub quat: [f64; 4],
     /// °/s
     pub gyro: [f64; 3],
+    /// How hard the head moves: the size of the acceleration with gravity
+    /// taken out, g (the vector is in the bud's own axes, which differ
+    /// between the buds and with fit, so only its size is used)
+    pub accel: f64,
+    /// How much the head moves, one number
+    pub energy: f32,
 }
 
 fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
@@ -124,6 +140,25 @@ fn block(b: &[u8]) -> Option<Sample> {
         state: b[11],
         quat: [w, x, y, z],
         gyro: [i16_at(26) * 0.122, i16_at(28) * 0.122, i16_at(30) * 0.122],
+        // ~1000 per g ([44..50], gravity, read 1.00 g at rest, 12-20)
+        accel: (i16_at(38).powi(2) + i16_at(40).powi(2) + i16_at(42).powi(2)).sqrt() / 1000.0,
+        energy: f32::from_le_bytes(b[50..54].try_into().ok()?),
+    })
+}
+
+/// Whether an AACP packet is the AirPods announcing the head motion service:
+/// at connect, and again when the main AirPod changes, which cancels a stream
+/// (MousePods: re-ask after each announcement)
+pub fn announces(packet: &[u8]) -> bool {
+    let Some(body) = packet.get(12..) else {
+        return false;
+    };
+    if packet[4] != 0x17 || packet[6..10] != [0x00, 0x00, 0x10, 0x00] {
+        return false;
+    }
+    fields(body).is_some_and(|top| {
+        top.iter()
+            .any(|(f, msg)| *f == 5 && varint_field(msg, 1) == Some(DEVMOTION as u64))
     })
 }
 
@@ -186,9 +221,31 @@ struct Center {
     heading: f64,
 }
 
+/// Where the head faces along the streaming bud's sensor: the right AirPod
+/// is the left one's mirror image, so it faces the other way (with the right
+/// one streaming, pitch and roll read reversed otherwise, 12-20)
+fn facing(right: bool) -> f64 {
+    if right { 180.0 } else { 0.0 }
+}
+
 impl Center {
-    fn at(quat: [f64; 4]) -> Self {
-        Center { quat, heading: angles(quat)[0] }
+    fn at(quat: [f64; 4], right: bool) -> Self {
+        Center { quat, heading: angles(quat)[0] + facing(right) }
+    }
+
+    /// A new bud taking over mid-stream: the center that makes `quat` read as
+    /// `turn`, the head's last turn from the old bud (taking the head to have
+    /// held still over the handover). Pitch and roll carry over exactly (both
+    /// buds measure them against gravity); yaw, by that assumption.
+    fn carried(quat: [f64; 4], turn: [f64; 4], right: bool) -> Self {
+        let mut heading = angles(quat)[0] + facing(right);
+        let mut center = Center { quat, heading };
+        for _ in 0..10 {
+            let q = mul(mul(mul(about_z(heading), conj(turn)), about_z(-heading)), quat);
+            center = Center { quat: q, heading };
+            heading = angles(q)[0] + facing(right);
+        }
+        center
     }
 
     /// The head's turn since straight ahead, in the head's own frame. The
@@ -219,9 +276,9 @@ fn state_name(state: u8) -> String {
     }
 }
 
-/// One sample as a JSON line, relative to `center`, `t` in ms since `start_ns`
-fn line(s: &Sample, center: &Center, start_ns: u64) -> String {
-    let (q, [yaw, pitch, roll]) = center.relative(s.quat);
+/// One sample as a JSON line: `q` and the angles relative to the center, `t`
+/// in ms since `start_ns`
+fn line(s: &Sample, q: [f64; 4], [yaw, pitch, roll]: [f64; 3], start_ns: u64) -> String {
     let r = |v: f64| (v * 100.0).round() / 100.0;
     serde_json::json!({
         "kind": "sample",
@@ -231,6 +288,8 @@ fn line(s: &Sample, center: &Center, start_ns: u64) -> String {
         "roll": r(roll),
         "quat": q.map(|v| (v * 10000.0).round() / 10000.0),
         "gyro": s.gyro.map(r),
+        "accel": (s.accel * 1000.0).round() / 1000.0,
+        "energy": (s.energy as f64 * 1000.0).round() / 1000.0,
         "state": state_name(s.state),
     })
     .to_string()
@@ -272,6 +331,18 @@ struct Inner {
     /// The next sample becomes straight ahead
     recenter: bool,
     center: Option<Center>,
+    /// The right AirPod streams (PrimaryBud), as of the last center
+    right: bool,
+    /// The next sample comes from a new bud: carry the pose over
+    handoff: bool,
+    /// The head's last turn from straight ahead
+    last_turn: Option<[f64; 4]>,
+    /// Recent turns, to find the head's pose from before the main AirPod
+    /// started coming out
+    history: std::collections::VecDeque<(std::time::Instant, [f64; 4])>,
+    /// The main AirPod is out of its ear: its samples are a hand's, not the
+    /// head's, so none go out until the next one takes over
+    frozen: Option<std::time::Instant>,
     start_ns: Option<u64>,
     seq: u32,
     /// When a stream nobody asked for was last stopped
@@ -342,6 +413,11 @@ impl HeadTracker {
             {
                 let mut inner = self.lock();
                 inner.recenter = true;
+                inner.handoff = false;
+                inner.center = None;
+                inner.last_turn = None;
+                inner.history.clear();
+                inner.frozen = None;
                 inner.start_ns = None;
             }
             if !self.ask(INTERVAL_US).await {
@@ -384,25 +460,54 @@ impl HeadTracker {
             }
             return;
         }
+        // Which bud streams sets the frame: looked up when a center is due
+        let center_due = {
+            let inner = self.lock();
+            inner.recenter || inner.handoff || inner.center.is_none()
+        };
+        if center_due {
+            let right = self.hub.state(&self.address).await.is_some_and(|s| s.primary_bud == "right");
+            self.lock().right = right;
+        }
         let stop = {
             let mut inner = self.lock();
             if !inner.running {
                 return;
             }
+            if inner.frozen.is_some_and(|t| t.elapsed() >= FROZEN_MAX) && !inner.handoff {
+                inner.frozen = None;
+            }
             for s in samples.iter().filter(|s| !blank(s)) {
-                if inner.recenter || inner.center.is_none() {
-                    inner.center = Some(Center::at(s.quat));
+                if inner.frozen.is_some() && !inner.handoff {
+                    continue;
+                }
+                if inner.handoff {
+                    inner.frozen = None;
+                    inner.center = Some(match inner.last_turn {
+                        Some(turn) => Center::carried(s.quat, turn, inner.right),
+                        None => Center::at(s.quat, inner.right),
+                    });
+                    inner.handoff = false;
+                    inner.recenter = false;
+                } else if inner.recenter || inner.center.is_none() {
+                    inner.center = Some(Center::at(s.quat, inner.right));
                     inner.recenter = false;
                 }
                 let start_ns = *inner.start_ns.get_or_insert(s.t_ns);
-                let center = inner.center.expect("set above");
+                let (q, angles) = inner.center.expect("set above").relative(s.quat);
+                inner.last_turn = Some(q);
+                let now = std::time::Instant::now();
+                inner.history.push_back((now, q));
+                while inner.history.front().is_some_and(|(t, _)| now.duration_since(*t) > HISTORY) {
+                    inner.history.pop_front();
+                }
                 let mut text: Option<String> = None;
                 inner.clients.retain_mut(|c| {
                     if c.last_ns.is_some_and(|last| s.t_ns.saturating_sub(last) < c.every_ns) {
                         return true;
                     }
                     c.last_ns = Some(s.t_ns);
-                    let text = text.get_or_insert_with(|| line(s, &center, start_ns));
+                    let text = text.get_or_insert_with(|| line(s, q, angles, start_ns));
                     c.send(text.as_bytes())
                 });
             }
@@ -414,6 +519,68 @@ impl HeadTracker {
             info!("{}: head tracking stopped: no clients left", self.address);
             self.set_running(false).await;
         }
+    }
+
+    /// The AirPods announced their sensors again: the main AirPod changed, and
+    /// the stream with it. Ask again; the new bud's samples carry the pose on.
+    pub async fn on_announce(&self) {
+        let first = {
+            let mut inner = self.lock();
+            if !inner.running {
+                return;
+            }
+            let first = !inner.handoff;
+            inner.handoff = true;
+            if first {
+                let line = serde_json::json!({ "kind": "handoff", "reason": "main AirPod changed" }).to_string() + "\n";
+                inner.clients.retain_mut(|c| c.send(line.as_bytes()));
+            }
+            first
+        };
+        if first {
+            info!("{}: the AirPods announced their sensors again; asking the new main AirPod", self.address);
+        }
+        self.ask(INTERVAL_US).await;
+    }
+
+    /// The main AirPod left its ear (another still in): until the next one
+    /// takes over, its samples are a hand's. Hold the stream, and take the
+    /// head's pose from before it started coming out.
+    pub fn main_out(&self) {
+        let mut inner = self.lock();
+        if !inner.running || inner.frozen.is_some() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        inner.frozen = Some(now);
+        let before = inner
+            .history
+            .iter()
+            .rev()
+            .find(|(t, _)| now.duration_since(*t) >= EAR_LAG)
+            .or(inner.history.front())
+            .map(|(_, q)| *q);
+        if before.is_some() {
+            inner.last_turn = before;
+        }
+        info!("{}: the main AirPod is out of its ear; holding the head's pose", self.address);
+    }
+
+    /// This computer was told it lost the audio. Removing the main AirPod
+    /// does that for a moment (back within 0.1 s, 12-20), so wait: if the
+    /// audio is back, ask again (the stream may have been cut); if not, it
+    /// moved, and the AirPods ended the stream.
+    pub fn audio_lost(&self) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(AUDIO_GRACE).await;
+            let owns = me.hub.state(&me.address).await.is_some_and(|s| s.owns_audio);
+            if !owns {
+                me.end("audio moved", false).await;
+            } else if me.lock().running {
+                me.ask(INTERVAL_US).await;
+            }
+        });
     }
 
     /// The stream ends: clients get a last line and are closed. `stop`: ask
@@ -483,30 +650,79 @@ mod tests {
         assert!(parse(&other).is_empty());
     }
 
+    fn sample(quat: [f64; 4]) -> Sample {
+        Sample { t_ns: 5_000_000, state: 0x43, quat, gyro: [0.0; 3], accel: 0.0, energy: 0.0 }
+    }
+
+    fn read(center: &Center, s: &Sample) -> serde_json::Value {
+        let (q, a) = center.relative(s.quat);
+        serde_json::from_str(&line(s, q, a, 0)).unwrap()
+    }
+
+    fn about_y(deg: f64) -> [f64; 4] {
+        let h = deg.to_radians() / 2.0;
+        [h.cos(), 0.0, h.sin(), 0.0]
+    }
+
     #[test]
     fn centered_angles_are_the_heads_turn() {
-        let turned = |yaw: f64| Sample { t_ns: 5_000_000, state: 0x43, quat: about_z(yaw), gyro: [0.0; 3] };
-        let get = |center: &Center, s: &Sample| -> serde_json::Value { serde_json::from_str(&line(s, center, 0)).unwrap() };
-        let center = Center::at(about_z(30.0));
-        let v = get(&center, &turned(30.0));
+        let center = Center::at(about_z(30.0), false);
+        let v = read(&center, &sample(about_z(30.0)));
         assert_eq!(v["yaw"], 0.0);
         assert_eq!(v["t"], 5);
         assert_eq!(v["state"], "still");
-        assert!((get(&center, &turned(45.0))["yaw"].as_f64().unwrap() - 15.0).abs() < 0.01);
+        assert!((read(&center, &sample(about_z(45.0)))["yaw"].as_f64().unwrap() - 15.0).abs() < 0.01);
         // Across ±180
-        let center = Center::at(about_z(170.0));
-        assert!((get(&center, &turned(-170.0))["yaw"].as_f64().unwrap() - 20.0).abs() < 0.01);
-        // Looking up is a negative turn about the sensor's y: pitch positive
-        let h = (-20f64).to_radians() / 2.0;
-        let up = Sample { quat: [h.cos(), 0.0, h.sin(), 0.0], ..turned(0.0) };
-        let v = get(&Center::at([1.0, 0.0, 0.0, 0.0]), &up);
+        let center = Center::at(about_z(170.0), false);
+        assert!((read(&center, &sample(about_z(-170.0)))["yaw"].as_f64().unwrap() - 20.0).abs() < 0.01);
+        // Looking up is a negative turn about the left bud's y: pitch positive
+        let v = read(&Center::at([1.0, 0.0, 0.0, 0.0], false), &sample(about_y(-20.0)));
         assert!((v["pitch"].as_f64().unwrap() - 20.0).abs() < 0.01);
         assert!(v["yaw"].as_f64().unwrap().abs() < 0.01);
         // Turning about the vertical stays yaw whatever the heading
-        let center = Center::at(about_z(90.0));
-        let v = get(&center, &turned(100.0));
+        let v = read(&Center::at(about_z(90.0), false), &sample(about_z(100.0)));
         assert!((v["yaw"].as_f64().unwrap() - 10.0).abs() < 0.01 && v["pitch"].as_f64().unwrap().abs() < 0.01);
         // A blank sample isn't one
-        assert!(blank(&Sample { quat: [1.0, 0.0, 0.0, 0.0], ..turned(0.0) }));
+        assert!(blank(&sample([1.0, 0.0, 0.0, 0.0])));
+    }
+
+    #[test]
+    fn the_right_bud_is_a_mirror_image() {
+        // The same sensor turn reads as pitch the other way, yaw the same
+        let left = read(&Center::at([1.0, 0.0, 0.0, 0.0], false), &sample(about_y(-20.0)));
+        let right = read(&Center::at([1.0, 0.0, 0.0, 0.0], true), &sample(about_y(-20.0)));
+        assert!((left["pitch"].as_f64().unwrap() + right["pitch"].as_f64().unwrap()).abs() < 0.01);
+        let right = read(&Center::at(about_z(10.0), true), &sample(about_z(40.0)));
+        assert!((right["yaw"].as_f64().unwrap() - 30.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_new_bud_carries_the_pose_on() {
+        // The old (left) bud: the head turned 30° left and 10° up
+        let old = Center::at(about_z(5.0), false);
+        let (turn, before) = old.relative(mul(mul(about_z(35.0), about_y(-10.0)), [1.0, 0.0, 0.0, 0.0]));
+        // The new (right) bud starts from its own, unrelated reference
+        let new_quat = mul(about_z(-120.0), about_y(25.0));
+        let center = Center::carried(new_quat, turn, true);
+        let (_, after) = center.relative(new_quat);
+        for k in 0..3 {
+            assert!((before[k] - after[k]).abs() < 0.05, "{before:?} vs {after:?}");
+        }
+        // And it moves on from there: 10° more to the left reads 10° more
+        let (_, later) = center.relative(mul(about_z(10.0), new_quat));
+        assert!((later[0] - before[0] - 10.0).abs() < 0.5, "{later:?}");
+    }
+
+    #[test]
+    fn announcements_are_told_apart() {
+        let packet = |service: u8| {
+            let body = [0x08, 0x01, 0x10, 0x03, 0x2a, 0x06, 0x08, service, 0x12, 0x02, 0xaa, 0xbb];
+            let mut p = vec![0x04, 0x00, 0x04, 0x00, 0x17, 0x00, 0x00, 0x00, 0x10, 0x00, body.len() as u8, 0x00];
+            p.extend_from_slice(&body);
+            p
+        };
+        assert!(announces(&packet(DEVMOTION)));
+        assert!(!announces(&packet(0x0e)));
+        assert!(!announces(&hex::decode(PACKET).unwrap()));
     }
 }

@@ -312,6 +312,10 @@ pub async fn start(hub: Hub, address: String) -> Option<Session> {
                     head.on_samples(samples).await;
                     continue;
                 }
+                if let AACPEvent::SensorsAnnounced = event {
+                    head.on_announce().await;
+                    continue;
+                }
                 if let AACPEvent::Disconnected = event {
                     // Stopping the session aborts this task, so hand it off.
                     let hub = hub.clone();
@@ -410,7 +414,16 @@ async fn handle_event(
                 hub.forget_case_frame(address).await;
             }
             let case_frame_live = hub.case_frame_live(address).await;
+            // The main AirPod comes first
+            let primary = batteries.iter().find_map(|b| match b.component {
+                BatteryComponent::Left => Some("left"),
+                BatteryComponent::Right => Some("right"),
+                _ => None,
+            });
             hub.update(address, |s| {
+                if let Some(primary) = primary {
+                    s.primary_bud = primary.to_string();
+                }
                 for b in &batteries {
                     let absent = b.status == BatteryStatus::Disconnected;
                     let battery = Battery::reading(b.level as i32, b.status == BatteryStatus::Charging);
@@ -461,11 +474,12 @@ async fn handle_event(
                 }
             })
             .await;
-            // The AirPods end a head tracking stream as the audio leaves
+            // The AirPods end a head tracking stream as the audio leaves; it
+            // also leaves for a moment as the main AirPod comes out
             if owns == Some(false)
                 && let Some(head) = hub.head(address).await
             {
-                head.end("audio moved", false).await;
+                head.audio_lost();
             }
             if let Some(owns) = owns {
                 switcher.on_ownership(owns).await;
@@ -487,6 +501,15 @@ async fn handle_event(
             let (was_in, any_in) = (in_ear(&old), in_ear(&new));
             if !any_in {
                 media.end_conversation("No AirPod in an ear").await;
+                if let Some(head) = hub.head(address).await {
+                    head.end("not worn", true).await;
+                }
+            } else if old.first() == Some(&EarDetectionStatus::InEar)
+                && new.first() != Some(&EarDetectionStatus::InEar)
+                && let Some(head) = hub.head(address).await
+            {
+                // The main AirPod (first) came out, another is still in
+                head.main_out();
             }
             // The AirPods' own Automatic Ear Detection setting turns this off,
             // as on iOS (pause / resume stop there too). The AirPods never report

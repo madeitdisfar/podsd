@@ -7,7 +7,7 @@
 //!   {"kind":"state","running":true,"devices":[{"address":"…","name":"…","model":"A3064",
 //!     "connected":true,"ready":true,
 //!     "battery":{"left":{"level":100,"charging":true},"right":{…},"case":{…},"headphone":{…}},
-//!     "batterySource":"aacp","ear":{"primary":"in-ear","secondary":"in-case","inEar":true},
+//!     "batterySource":"aacp","ear":{"primary":"in-ear","primaryBud":"left","secondary":"in-case","inEar":true},
 //!     "listeningMode":"noise-cancellation","ownsAudio":true,"caseOpen":false,"reconnecting":false,
 //!     "headTracking":false,
 //!     "settings":{"one-bud-anc":false,…}}]}
@@ -160,6 +160,7 @@ fn device_json(props: &Props) -> Json {
         "batterySource": get(props, "BatterySource"),
         "ear": {
             "primary": get(props, "EarPrimary"),
+            "primaryBud": get(props, "PrimaryBud"),
             "secondary": get(props, "EarSecondary"),
             "inEar": get(props, "InEar"),
         },

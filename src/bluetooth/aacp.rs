@@ -315,6 +315,9 @@ pub enum AACPEvent {
     CustomEq([u8; 4]),
     /// Head motion samples (headtracking.rs), ~100 a second while asked for
     HeadMotion(Vec<crate::headtracking::Sample>),
+    /// The AirPods announced their head motion service (at connect, and when
+    /// the main AirPod changes)
+    SensorsAnnounced,
     ProximityKeys(Vec<(u8, Vec<u8>)>),
     AudioSource(AudioSource),
     ConnectedDevices(Vec<ConnectedDevice>, Vec<ConnectedDevice>),
@@ -1042,10 +1045,16 @@ impl AACPManager {
             // Sensor messages; head motion samples go to the session
             opcodes::HEADTRACKING => {
                 let samples = crate::headtracking::parse(packet);
-                if samples.is_empty() {
+                let event = if !samples.is_empty() {
+                    Some(AACPEvent::HeadMotion(samples))
+                } else {
                     debug!("Received a 0x17 message: {}", hex::encode(packet));
-                } else if let Some(ref tx) = self.state.lock().await.event_tx {
-                    let _ = tx.send(AACPEvent::HeadMotion(samples));
+                    crate::headtracking::announces(packet).then_some(AACPEvent::SensorsAnnounced)
+                };
+                if let Some(event) = event
+                    && let Some(ref tx) = self.state.lock().await.event_tx
+                {
+                    let _ = tx.send(event);
                 }
             }
             // Sent at every connect and on every change, from any device

@@ -127,7 +127,7 @@ keeps the last one. A new `state` line comes on every change, and when podsd sta
   "battery":{"left":{"level":100,"charging":true},"right":{"level":100,"charging":true},
              "case":{"level":99,"charging":false},"headphone":{"level":null,"charging":false}},
   "batterySource":"aacp",
-  "ear":{"primary":"in-case","secondary":"in-case","inEar":false},
+  "ear":{"primary":"in-case","primaryBud":"left","secondary":"in-case","inEar":false},
   "listeningMode":"noise-cancellation","ownsAudio":false,"headTracking":false,
   "settings":{"conversation-awareness":false,"one-bud-anc":false,"press-speed":"default","…":"…"}}]}
 {"kind":"stemPress","address":"AA:BB:CC:DD:EE:FF","press":"double","bud":"left"}
@@ -137,7 +137,8 @@ keeps the last one. A new `state` line comes on every change, and when podsd sta
 
 `level` is `null` when unknown. `connected`: BlueZ has them; `ready`: the control channel is up
 (everything else is only live while it is). `ear.primary`/`secondary` are the primary and
-secondary bud, not left and right: `in-ear`, `out-of-ear`, `in-case`, `disconnected` or `""`.
+secondary bud, not left and right (`ear.primaryBud` says which the primary is): `in-ear`,
+`out-of-ear`, `in-case`, `disconnected` or `""`.
 
 [`examples/quickshell/Pods.qml`](examples/quickshell/Pods.qml) is a ready Quickshell service
 built on it.
@@ -163,6 +164,7 @@ Session bus, service `io.github.madeitdisfar.Podsd`.
 | `CaseOpen` | b | the case's lid is open nearby (BLE adverts, see `bleMonitor`) |
 | `BatterySource` | s | `aacp`, `ble` (from adverts, while connected elsewhere) or `""` |
 | `EarPrimary`, `EarSecondary` | s | see above |
+| `PrimaryBud` | s | which AirPod is the main (primary) one: `left`, `right` or `""`; `EarPrimary` is its ear (`primaryBud` in `watch`'s `ear`) |
 | `InEar` | b | at least one bud in an ear |
 | `ListeningMode` | s | `off`, `transparency`, `adaptive`, `noise-cancellation` |
 | `ListeningModes` | as | the modes `SetListeningMode` takes now: Off only with `allow-off-mode`; with one bud in an ear, noise cancellation and Adaptive only with `one-bud-anc` (as on iOS) |
@@ -268,7 +270,8 @@ of JSON lines that any program can read: `HeadTracking(u rate)` returns a file d
 and `podsctl headtracking` prints the same stream.
 
 ```json
-{"kind":"sample","t":1520,"yaw":24.6,"pitch":1.2,"roll":2.0,"quat":[0.977,0.012,0.009,0.213],"gyro":[1.1,-0.4,38.2],"state":"moving"}
+{"kind":"sample","t":1520,"yaw":24.6,"pitch":1.2,"roll":2.0,"quat":[0.977,0.012,0.009,0.213],"gyro":[1.1,-0.4,38.2],"accel":0.05,"energy":0.003,"state":"moving"}
+{"kind":"handoff","reason":"main AirPod changed"}
 {"kind":"stopped","reason":"audio moved"}
 ```
 
@@ -276,7 +279,17 @@ and `podsctl headtracking` prints the same stream.
   positive; pitch: up positive; roll: toward the right shoulder positive. `quat` is the same
   turn as a quaternion (w, x, y, z); `gyro` the turn rate in °/s; `state` `still`,
   `small-motion` or `moving` (another value as its raw byte, e.g. `0x02`); `t` milliseconds
-  since the stream started.
+  since the stream started. `accel`: how hard the head moves, the acceleration with gravity
+  taken out, in g (about 0.02 still, 0.5-0.9 for a sharp nod or standing up); `energy`: the
+  buds' own measure of how much the head moves (0 still).
+- The samples come from the main AirPod (`PrimaryBud`); podsd turns either bud's into the
+  head's frame (the two are mirror images).
+- When the main AirPod comes out of an ear while the other stays in, the other one takes over:
+  a `handoff` line, a pause of 1-2 s with no samples, then samples again from the head's pose
+  before the AirPod started coming out (pitch and roll exact; yaw assumes the head held still,
+  so it may be a few degrees off: recenter). The AirPods notice the bud is out about a second
+  late, so the samples move with the hand for that second. Taking out the other AirPod changes
+  nothing.
 - Straight ahead is where the head is when the stream starts; `CenterHeadTracking()` (or
   `podsctl headtracking --center`) sets it again.
 - `rate` caps the samples a client gets; clients with different rates share one stream.
@@ -285,9 +298,10 @@ and `podsctl headtracking` prints the same stream.
   podsd stops a stream it finds.
 - Only the device that has the AirPods' audio can start it. While another device has it,
   `HeadTracking()` fails (`MoveHere()` takes it; podsd doesn't by itself). The stream ends when
-  the audio moves away (`"reason":"audio moved"`) or the link drops (`"disconnected"`), with a
-  last `stopped` line; then the descriptor closes. It also closes without that line if podsd
-  goes away.
+  the audio moves away (`"reason":"audio moved"`; a moment away, as when the main AirPod comes
+  out, doesn't count), no AirPod is in an ear (`"not worn"`) or the link drops
+  (`"disconnected"`), with a last `stopped` line; then the descriptor closes. It also closes
+  without that line if podsd goes away.
 
 ### Games, through opentrack
 

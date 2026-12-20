@@ -193,6 +193,11 @@ impl DeviceIface {
     async fn ear_secondary(&self) -> String {
         self.st().await.ear_secondary
     }
+    /// The main AirPod, "left" or "right" ("" unknown): EarPrimary is its ear
+    #[zbus(property)]
+    async fn primary_bud(&self) -> String {
+        self.st().await.primary_bud
+    }
     #[zbus(property)]
     async fn in_ear(&self) -> bool {
         self.st().await.in_ear()
