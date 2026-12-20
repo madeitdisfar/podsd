@@ -86,6 +86,10 @@ enum Command {
         /// Recenter the running stream (straight ahead is now) and exit
         #[arg(long)]
         center: bool,
+        /// Send it to opentrack's "UDP over network" input instead of printing
+        /// it (default 127.0.0.1:4242)
+        #[arg(long, value_name = "HOST:PORT", num_args = 0..=1, default_missing_value = "127.0.0.1:4242")]
+        opentrack: Option<String>,
     },
 }
 
@@ -316,6 +320,43 @@ fn signal_line(out: &mut std::io::Stdout, msg: &zbus::Message) {
     }
 }
 
+/// opentrack's "UDP over network" input: six little-endian doubles per packet,
+/// x, y, z (cm) and yaw, pitch, roll (degrees). The AirPods give rotation only.
+/// opentrack's yaw is positive to the right (its FlightGear output sends
+/// heading = -yaw, its SimConnect output yaw as is) and its roll toward the
+/// left shoulder (checked in a game), both the other way from podsd's; pitch
+/// agrees. Its preview head faces you, so it looks right either way.
+fn opentrack_packet(yaw: f64, pitch: f64, roll: f64) -> [u8; 48] {
+    let mut packet = [0u8; 48];
+    for (i, v) in [0.0, 0.0, 0.0, yaw, pitch, roll].into_iter().enumerate() {
+        packet[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    packet
+}
+
+/// Sends each sample to opentrack until the stream ends
+fn to_opentrack(stream: std::fs::File, target: &str) -> Result<(), String> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    socket.connect(target).map_err(|e| format!("{target}: {e}"))?;
+    eprintln!("Sending head tracking to opentrack at {target} (UDP); Ctrl+C stops");
+    for line in std::io::BufRead::lines(std::io::BufReader::new(stream)) {
+        let line = line.map_err(|e| e.to_string())?;
+        let Ok(v) = serde_json::from_str::<Json>(&line) else { continue };
+        match v["kind"].as_str() {
+            Some("sample") => {
+                let num = |k: &str| v[k].as_f64().unwrap_or(0.0);
+                // opentrack may not be listening yet: keep sending
+                let _ = socket.send(&opentrack_packet(-num("yaw"), num("pitch"), -num("roll")));
+            }
+            Some("stopped") => {
+                return Err(format!("head tracking stopped: {}", v["reason"].as_str().unwrap_or("?")));
+            }
+            _ => {}
+        }
+    }
+    Err("head tracking stopped: podsd went away".into())
+}
+
 fn fmt_battery(b: &Json) -> Option<String> {
     let level = b["level"].as_i64()?;
     Some(format!("{}%{}", level, if b["charging"].as_bool() == Some(true) { " (charging)" } else { "" }))
@@ -473,7 +514,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             let name = get(props, "Name").as_str().unwrap_or_default().to_string();
             println!("Forgot {name}");
         }
-        Command::Headtracking { rate, center } => {
+        Command::Headtracking { rate, center, opentrack } => {
             if center {
                 call(&conn, path, "CenterHeadTracking", &()).await?;
                 return Ok(());
@@ -481,6 +522,9 @@ async fn run(cli: Cli) -> Result<(), String> {
             let reply = call(&conn, path, "HeadTracking", &(rate,)).await?;
             let fd: zbus::zvariant::OwnedFd = reply.body().deserialize().map_err(|e| e.to_string())?;
             let file = std::fs::File::from(std::os::fd::OwnedFd::from(fd));
+            if let Some(target) = opentrack {
+                return to_opentrack(file, &target);
+            }
             let mut out = std::io::stdout();
             // Ends when podsd closes it (the stream stopped: its last line says why)
             for line in std::io::BufRead::lines(std::io::BufReader::new(file)) {

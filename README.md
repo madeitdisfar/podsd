@@ -108,6 +108,7 @@ podsctl move-here               take the AirPods over from the other device
 podsctl forget                  unpair the AirPods and delete what podsd keeps about them
 podsctl headtracking [--rate N]  head motion as JSON lines until stopped (see Head tracking)
 podsctl headtracking --center    straight ahead is now
+podsctl headtracking --opentrack [HOST:PORT]   send it to opentrack (see Head tracking)
 ```
 
 `-d <address or name>` picks the AirPods; the default is the connected pair. `forget` takes
@@ -286,6 +287,22 @@ and `podsctl headtracking` prints the same stream.
   the audio moves away (`"reason":"audio moved"`) or the link drops (`"disconnected"`), with a
   last `stopped` line; then the descriptor closes. It also closes without that line if podsd
   goes away.
+
+### Games, through opentrack
+
+[opentrack](https://github.com/opentrack/opentrack) (AUR `opentrack`) takes head tracking in
+and gives it to games: TrackIR / FreeTrack for flight, racing and space sims (through its
+Wine output for games run with Proton or Wine), or a virtual joystick. It also smooths,
+curves and centers the motion. To use the AirPods with it:
+
+1. In opentrack, set the input to "UDP over network" (port 4242), pick an output, and start it.
+2. With this computer playing (it needs the audio), run `podsctl headtracking --opentrack`
+   (or `--opentrack HOST:PORT`).
+
+podsctl sends each sample as opentrack's 6 doubles (position 0, 0, 0: the AirPods give
+rotation only; then yaw, pitch, roll in opentrack's directions: yaw and roll are the other way
+round from podsd's), about 100 a second, until Ctrl+C or the stream ends. opentrack's preview
+head faces you, like a mirror image, so check directions in a game.
 
 Found with the help of [MousePods](https://github.com/starman-tech/mousepods) (the sensor
 service and its data layout) and LibrePods.
