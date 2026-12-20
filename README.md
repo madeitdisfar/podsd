@@ -270,7 +270,7 @@ of JSON lines that any program can read: `HeadTracking(u rate)` returns a file d
 and `podsctl headtracking` prints the same stream.
 
 ```json
-{"kind":"sample","t":1520,"yaw":24.6,"pitch":1.2,"roll":2.0,"quat":[0.977,0.012,0.009,0.213],"gyro":[1.1,-0.4,38.2],"accel":0.05,"energy":0.003,"state":"moving"}
+{"kind":"sample","t":1520,"yaw":24.6,"pitch":1.2,"roll":2.0,"quat":[0.977,0.012,0.009,0.213],"gyro":[1.1,-0.4,38.2],"accel":0.05,"accelHead":[0.04,-0.01,0.02],"energy":0.003,"state":"moving"}
 {"kind":"handoff","reason":"main AirPod changed"}
 {"kind":"stopped","reason":"audio moved"}
 ```
@@ -280,8 +280,10 @@ and `podsctl headtracking` prints the same stream.
   turn as a quaternion (w, x, y, z); `gyro` the turn rate in °/s; `state` `still`,
   `small-motion` or `moving` (another value as its raw byte, e.g. `0x02`); `t` milliseconds
   since the stream started. `accel`: how hard the head moves, the acceleration with gravity
-  taken out, in g (about 0.02 still, 0.5-0.9 for a sharp nod or standing up); `energy`: the
-  buds' own measure of how much the head moves (0 still).
+  taken out, in g (about 0.02 still, 0.5-0.9 for a sharp nod or standing up); `accelHead`:
+  the same acceleration as forward, left, up in the head's own frame, positive the way the head
+  moves (leaning forward, then stopping: forward, then backward); `energy`: the buds' own
+  measure of how much the head moves (0 still).
 - The samples come from the main AirPod (`PrimaryBud`); podsd turns either bud's into the
   head's frame (the two are mirror images).
 - When the main AirPod comes out of an ear while the other stays in, the other one takes over:

@@ -69,6 +69,9 @@ pub struct Sample {
     pub accel: f64,
     /// How much the head moves, one number
     pub energy: f32,
+    /// The same acceleration as reported, in the bud's own axes (g; the
+    /// AirPods give it the other way round from the head's movement)
+    pub accel_raw: [f64; 3],
 }
 
 fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
@@ -143,6 +146,7 @@ fn block(b: &[u8]) -> Option<Sample> {
         // ~1000 per g ([44..50], gravity, read 1.00 g at rest, 12-20)
         accel: (i16_at(38).powi(2) + i16_at(40).powi(2) + i16_at(42).powi(2)).sqrt() / 1000.0,
         energy: f32::from_le_bytes(b[50..54].try_into().ok()?),
+        accel_raw: [i16_at(38) / 1000.0, i16_at(40) / 1000.0, i16_at(42) / 1000.0],
     })
 }
 
@@ -262,6 +266,26 @@ impl Center {
     }
 }
 
+/// v turned by q
+fn rotate(q: [f64; 4], [x, y, z]: [f64; 3]) -> [f64; 3] {
+    let [_, a, b, c] = mul(mul(q, [0.0, x, y, z]), conj(q));
+    [a, b, c]
+}
+
+impl Center {
+    /// The head's acceleration in its own frame: forward, left, up (g). The
+    /// orientation turns the bud's axes into the world's, whose z is up
+    /// (gravity turned that way reads (0, 0, -1), 12-20); the center's
+    /// heading and the head's turn since then give the head's directions.
+    /// The AirPods report acceleration the other way round from the motion
+    /// (leaning forward read negative first, with either bud main): flipped.
+    fn accel_head(&self, s: &Sample, turn: [f64; 4]) -> [f64; 3] {
+        let world = rotate(s.quat, s.accel_raw);
+        let level = rotate(about_z(-self.heading), world);
+        rotate(conj(turn), level).map(|v| -v)
+    }
+}
+
 /// The first samples after a start carry no orientation
 fn blank(s: &Sample) -> bool {
     s.quat[1] == 0.0 && s.quat[2] == 0.0 && s.quat[3] == 0.0
@@ -278,7 +302,7 @@ fn state_name(state: u8) -> String {
 
 /// One sample as a JSON line: `q` and the angles relative to the center, `t`
 /// in ms since `start_ns`
-fn line(s: &Sample, q: [f64; 4], [yaw, pitch, roll]: [f64; 3], start_ns: u64) -> String {
+fn line(s: &Sample, q: [f64; 4], [yaw, pitch, roll]: [f64; 3], accel_head: [f64; 3], start_ns: u64) -> String {
     let r = |v: f64| (v * 100.0).round() / 100.0;
     serde_json::json!({
         "kind": "sample",
@@ -291,6 +315,7 @@ fn line(s: &Sample, q: [f64; 4], [yaw, pitch, roll]: [f64; 3], start_ns: u64) ->
         "accel": (s.accel * 1000.0).round() / 1000.0,
         "energy": (s.energy as f64 * 1000.0).round() / 1000.0,
         "state": state_name(s.state),
+        "accelHead": accel_head.map(|v| (v * 1000.0).round() / 1000.0),
     })
     .to_string()
         + "\n"
@@ -501,13 +526,14 @@ impl HeadTracker {
                 while inner.history.front().is_some_and(|(t, _)| now.duration_since(*t) > HISTORY) {
                     inner.history.pop_front();
                 }
+                let accel_head = inner.center.expect("set above").accel_head(s, q);
                 let mut text: Option<String> = None;
                 inner.clients.retain_mut(|c| {
                     if c.last_ns.is_some_and(|last| s.t_ns.saturating_sub(last) < c.every_ns) {
                         return true;
                     }
                     c.last_ns = Some(s.t_ns);
-                    let text = text.get_or_insert_with(|| line(s, q, angles, start_ns));
+                    let text = text.get_or_insert_with(|| line(s, q, angles, accel_head, start_ns));
                     c.send(text.as_bytes())
                 });
             }
@@ -651,12 +677,12 @@ mod tests {
     }
 
     fn sample(quat: [f64; 4]) -> Sample {
-        Sample { t_ns: 5_000_000, state: 0x43, quat, gyro: [0.0; 3], accel: 0.0, energy: 0.0 }
+        Sample { t_ns: 5_000_000, state: 0x43, quat, gyro: [0.0; 3], accel: 0.0, energy: 0.0, accel_raw: [0.0; 3] }
     }
 
     fn read(center: &Center, s: &Sample) -> serde_json::Value {
         let (q, a) = center.relative(s.quat);
-        serde_json::from_str(&line(s, q, a, 0)).unwrap()
+        serde_json::from_str(&line(s, q, a, center.accel_head(s, q), 0)).unwrap()
     }
 
     fn about_y(deg: f64) -> [f64; 4] {
@@ -694,6 +720,35 @@ mod tests {
         assert!((left["pitch"].as_f64().unwrap() + right["pitch"].as_f64().unwrap()).abs() < 0.01);
         let right = read(&Center::at(about_z(10.0), true), &sample(about_z(40.0)));
         assert!((right["yaw"].as_f64().unwrap() - 30.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn acceleration_comes_out_in_the_heads_directions() {
+        let near = |v: &serde_json::Value, want: [f64; 3]| {
+            let got: Vec<f64> = v["accelHead"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+            (0..3).all(|k| (got[k] - want[k]).abs() < 0.01)
+        };
+        // Left bud, facing along its x: moving forward reads -x
+        let s = Sample { accel_raw: [-0.5, 0.0, 0.0], ..sample([1.0, 0.0, 0.0, 0.0]) };
+        assert!(near(&read(&Center::at([1.0, 0.0, 0.0, 0.0], false), &s), [0.5, 0.0, 0.0]));
+        // Right bud, its mirror image: forward along its -x reads +x
+        let s = Sample { accel_raw: [0.5, 0.0, 0.0], ..sample([1.0, 0.0, 0.0, 0.0]) };
+        assert!(near(&read(&Center::at([1.0, 0.0, 0.0, 0.0], true), &s), [0.5, 0.0, 0.0]));
+        // Head turned 90° left: the world's +y is now ahead
+        let s = Sample { accel_raw: [0.0, 0.0, 0.0], ..sample(about_z(90.0)) };
+        let center = Center::at([1.0, 0.0, 0.0, 0.0], false);
+        let (q, _) = center.relative(s.quat);
+        let world_y = rotate(conj(s.quat), [0.0, -0.5, 0.0]); // reads -y for moving toward +y
+        let s = Sample { accel_raw: world_y, ..s };
+        let a = center.accel_head(&s, q);
+        assert!((a[0] - 0.5).abs() < 0.01 && a[1].abs() < 0.01, "{a:?}");
+        // Up is up whatever the bud's tilt
+        let tilted = mul(about_z(30.0), about_y(40.0));
+        let s = Sample { accel_raw: rotate(conj(tilted), [0.0, 0.0, -0.3]), ..sample(tilted) };
+        let center = Center::at(tilted, false);
+        let (q, _) = center.relative(s.quat);
+        let a = center.accel_head(&s, q);
+        assert!((a[2] - 0.3).abs() < 0.01, "{a:?}");
     }
 
     #[test]
