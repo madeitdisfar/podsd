@@ -35,7 +35,7 @@ PipeWire 1.6 + WirePlumber.
 | Switching with an Apple device: shared connection, automatic takeover on playback, Move back | Needs Apple's Device ID; see [Switching between devices](#switching-between-devices) |
 | Stem presses: play / pause, next, previous | The AirPods do it themselves over AVRCP, given `mpris-proxy` (see Install). `stemControl` instead has them report double / triple presses to podsd (`StemPress` signal), which skips tracks itself |
 | Keep the audio codec | Turns a switched-off audio profile back on, preferring AAC |
-| Head tracking | Head orientation from the buds' motion sensor, ~100 samples a second, as a stream any client can read. See [Head tracking](#head-tracking) |
+| Head tracking | Head orientation and acceleration from the buds' motion sensor, ~100 samples a second, as a stream any client can read. See [Head tracking](#head-tracking) |
 
 Rows marked "LibrePods' logic" work but haven't been re-tested in every case here.
 
@@ -288,10 +288,11 @@ and `podsctl headtracking` prints the same stream.
   head's frame (the two are mirror images).
 - When the main AirPod comes out of an ear while the other stays in, the other one takes over:
   a `handoff` line, a pause of 1-2 s with no samples, then samples again from the head's pose
-  before the AirPod started coming out (pitch and roll exact; yaw assumes the head held still,
-  so it may be a few degrees off: recenter). The AirPods notice the bud is out about a second
-  late, so the samples move with the hand for that second. Taking out the other AirPod changes
-  nothing.
+  before the AirPod started coming out (pitch and roll carry over closely; yaw assumes the head
+  held still, so it may be a few degrees off: recenter). The AirPods notice the bud is out
+  about a second late, so the samples move with the hand for that second. If the same AirPod
+  goes back in before the other takes over, its samples resume within 4 s. Taking out the
+  other AirPod changes nothing.
 - Straight ahead is where the head is when the stream starts; `CenterHeadTracking()` (or
   `podsctl headtracking --center`) sets it again.
 - `rate` caps the samples a client gets; clients with different rates share one stream.
