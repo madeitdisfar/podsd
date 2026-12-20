@@ -219,6 +219,11 @@ impl DeviceIface {
     async fn reconnecting(&self) -> bool {
         self.st().await.reconnecting
     }
+    /// The AirPods' head motion stream runs for a client (HeadTracking())
+    #[zbus(property)]
+    async fn head_tracking_active(&self) -> bool {
+        self.st().await.head_tracking
+    }
 
     /// Takes the AirPods over from the other device (Move back, "Use here")
     async fn move_here(&self) -> fdo::Result<()> {
@@ -388,6 +393,40 @@ impl DeviceIface {
         aacp.request_state()
             .await
             .map_err(|e| fdo::Error::Failed(format!("Sending to the AirPods failed: {e}")))
+    }
+
+    /// Head motion: a descriptor to read JSON lines from (see README), at
+    /// most `rate` samples a second (0: all, ~100). Only while this computer
+    /// has the audio. The AirPods' stream runs while a client holds one.
+    async fn head_tracking(&self, rate: u32) -> fdo::Result<zbus::zvariant::OwnedFd> {
+        let head = self
+            .hub
+            .head(&self.address)
+            .await
+            .ok_or_else(|| fdo::Error::Failed("AirPods are not connected".into()))?;
+        if !self.st().await.owns_audio {
+            return Err(fdo::Error::Failed(
+                "Another device has the AirPods' audio; head tracking needs it here (MoveHere() takes it)".into(),
+            ));
+        }
+        let fd = head
+            .open(rate)
+            .await
+            .map_err(|e| fdo::Error::Failed(format!("Head tracking failed: {e}")))?;
+        Ok(fd.into())
+    }
+
+    /// Straight ahead is wherever the head is now
+    async fn center_head_tracking(&self) -> fdo::Result<()> {
+        let running = match self.hub.head(&self.address).await {
+            Some(head) => head.center(),
+            None => false,
+        };
+        if running {
+            Ok(())
+        } else {
+            Err(fdo::Error::Failed("Head tracking isn't running".into()))
+        }
     }
 
     /// Asks BlueZ to connect the AirPods.

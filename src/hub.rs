@@ -27,6 +27,7 @@ pub struct Session {
     pub att: crate::bluetooth::att::ATTManager,
     pub media: MediaController,
     pub switcher: Option<crate::switching::Switcher>,
+    pub head: crate::headtracking::HeadTracker,
     pub tasks: Vec<JoinHandle<()>>,
 }
 
@@ -35,6 +36,7 @@ impl Session {
     /// as it is, and the tasks go first so the closing isn't taken for the
     /// link going down.
     async fn stop_for_reopen(self) {
+        self.head.end("reconnecting", true).await;
         for task in self.tasks {
             task.abort();
         }
@@ -51,6 +53,7 @@ impl Session {
     /// knows who has the audio (Switcher::on_card); only the daemon's exit
     /// turns it back on.
     pub async fn stop(self) {
+        self.head.end("disconnected", true).await;
         self.media.stop().await;
         self.att.shutdown().await;
         self.aacp.shutdown().await;
@@ -675,6 +678,15 @@ impl Hub {
             .and_then(|e| e.session.as_ref().map(|s| s.att.clone()))
     }
 
+    pub async fn head(&self, address: &str) -> Option<crate::headtracking::HeadTracker> {
+        self.0
+            .devices
+            .lock()
+            .await
+            .get(address)
+            .and_then(|e| e.session.as_ref().map(|s| s.head.clone()))
+    }
+
     pub async fn media(&self, address: &str) -> Option<crate::media_controller::MediaController> {
         self.0
             .devices
@@ -1012,6 +1024,8 @@ impl Hub {
             devices.values_mut().filter_map(|e| e.session.take()).collect()
         };
         for session in sessions {
+            // A head tracking stream outlives podsd unless stopped
+            session.head.end("podsd stopped", true).await;
             // Don't leave the AirPods silent once nothing manages them
             session.media.restore_profile_if_off().await;
             session.stop().await;

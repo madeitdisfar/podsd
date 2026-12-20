@@ -313,6 +313,8 @@ pub enum AACPEvent {
     SleepDetection(u8),
     /// The custom equalizer: mode, low, mid, high
     CustomEq([u8; 4]),
+    /// Head motion samples (headtracking.rs), ~100 a second while asked for
+    HeadMotion(Vec<crate::headtracking::Sample>),
     ProximityKeys(Vec<(u8, Vec<u8>)>),
     AudioSource(AudioSource),
     ConnectedDevices(Vec<ConnectedDevice>, Vec<ConnectedDevice>),
@@ -1037,6 +1039,15 @@ impl AACPManager {
             opcodes::EQ_DATA => {
                 debug!("Received EQ Data");
             }
+            // Sensor messages; head motion samples go to the session
+            opcodes::HEADTRACKING => {
+                let samples = crate::headtracking::parse(packet);
+                if samples.is_empty() {
+                    debug!("Received a 0x17 message: {}", hex::encode(packet));
+                } else if let Some(ref tx) = self.state.lock().await.event_tx {
+                    let _ = tx.send(AACPEvent::HeadMotion(samples));
+                }
+            }
             // Sent at every connect and on every change, from any device
             opcodes::CUSTOM_EQ => {
                 debug!("Received custom EQ: {}", hex::encode(&packet[4..]));
@@ -1129,6 +1140,11 @@ impl AACPManager {
         self.send_data_packet(&packet).await
     }
 
+    /// An `0x17` message (headtracking::request), from the opcode on
+    pub async fn send_data(&self, packet: &[u8]) -> Result<()> {
+        self.send_data_packet(packet).await
+    }
+
     /// The relayed messages (smart routing), built in bluetooth/relay.rs
     pub async fn send_media_information_new_device(
         &self,
@@ -1203,6 +1219,8 @@ async fn recv_thread(manager: AACPManager, sp: Arc<SeqPacket>) {
                 let data = &buf[..n];
                 if data.len() > 4 && data[4] == opcodes::PROXIMITY_KEYS_RSP {
                     debug!("Received {} bytes: <proximity keys, not logged>", n);
+                } else if data.len() > 4 && data[4] == opcodes::HEADTRACKING && !crate::headtracking::parse(data).is_empty() {
+                    // ~100 a second: not logged
                 } else {
                     debug!("Received {} bytes: {}", n, hex::encode(data));
                 }

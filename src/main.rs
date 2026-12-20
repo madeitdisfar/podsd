@@ -7,6 +7,7 @@ mod config;
 mod conversation;
 mod dbus_api;
 mod devices;
+mod headtracking;
 mod hub;
 mod media_controller;
 mod settings;

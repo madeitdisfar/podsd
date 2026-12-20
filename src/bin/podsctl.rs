@@ -9,6 +9,7 @@
 //!     "battery":{"left":{"level":100,"charging":true},"right":{…},"case":{…},"headphone":{…}},
 //!     "batterySource":"aacp","ear":{"primary":"in-ear","secondary":"in-case","inEar":true},
 //!     "listeningMode":"noise-cancellation","ownsAudio":true,"caseOpen":false,"reconnecting":false,
+//!     "headTracking":false,
 //!     "settings":{"one-bud-anc":false,…}}]}
 //!
 //! battery.case also has "live" (false: the last reading, kept while no bud is
@@ -76,6 +77,16 @@ enum Command {
     /// Unpair the AirPods and delete what podsd keeps about them (keys,
     /// remembered settings). They need pairing again.
     Forget,
+    /// Stream head motion as JSON lines until stopped (needs this computer to
+    /// have the AirPods' audio).
+    Headtracking {
+        /// At most this many samples a second (default: all, about 100)
+        #[arg(long, default_value_t = 0)]
+        rate: u32,
+        /// Recenter the running stream (straight ahead is now) and exit
+        #[arg(long)]
+        center: bool,
+    },
 }
 
 type Props = HashMap<String, OwnedValue>;
@@ -158,6 +169,7 @@ fn device_json(props: &Props) -> Json {
         // podsd is getting the AirPods back after they let this computer go
         // for another device: shells keep showing them as they were
         "reconnecting": get(props, "Reconnecting"),
+        "headTracking": get(props, "HeadTrackingActive"),
         "caseOpen": get(props, "CaseOpen"),
         "settings": get(props, "Settings"),
     })
@@ -460,6 +472,23 @@ async fn run(cli: Cli) -> Result<(), String> {
             call(&conn, path, "Forget", &()).await?;
             let name = get(props, "Name").as_str().unwrap_or_default().to_string();
             println!("Forgot {name}");
+        }
+        Command::Headtracking { rate, center } => {
+            if center {
+                call(&conn, path, "CenterHeadTracking", &()).await?;
+                return Ok(());
+            }
+            let reply = call(&conn, path, "HeadTracking", &(rate,)).await?;
+            let fd: zbus::zvariant::OwnedFd = reply.body().deserialize().map_err(|e| e.to_string())?;
+            let file = std::fs::File::from(std::os::fd::OwnedFd::from(fd));
+            let mut out = std::io::stdout();
+            // Ends when podsd closes it (the stream stopped: its last line says why)
+            for line in std::io::BufRead::lines(std::io::BufReader::new(file)) {
+                let line = line.map_err(|e| e.to_string())?;
+                if writeln!(out, "{line}").and_then(|_| out.flush()).is_err() {
+                    return Ok(());
+                }
+            }
         }
         Command::Status { .. } | Command::Watch => unreachable!(),
     }

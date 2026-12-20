@@ -35,6 +35,7 @@ PipeWire 1.6 + WirePlumber.
 | Switching with an Apple device: shared connection, automatic takeover on playback, Move back | Needs Apple's Device ID; see [Switching between devices](#switching-between-devices) |
 | Stem presses: play / pause, next, previous | The AirPods do it themselves over AVRCP, given `mpris-proxy` (see Install). `stemControl` instead has them report double / triple presses to podsd (`StemPress` signal), which skips tracks itself |
 | Keep the audio codec | Turns a switched-off audio profile back on, preferring AAC |
+| Head tracking | Head orientation from the buds' motion sensor, ~100 samples a second, as a stream any client can read. See [Head tracking](#head-tracking) |
 
 Rows marked "LibrePods' logic" work but haven't been re-tested in every case here.
 
@@ -48,12 +49,12 @@ of working out its encoding.
 |---|---|
 | **Audio & Routing** | |
 | Personalized Volume adjusting the volume here | The setting works (`personalized-volume`), and with it on the AirPods send Adaptive Volume messages (`0x4C`), which no project has decoded yet. On an iPhone the host seems to do the adjusting; podsd doesn't, so the volume here stays as set |
-| Spatial Audio, Personalized Spatial Audio | Head tracking stream not implemented |
+| Spatial Audio, Personalized Spatial Audio | Would need head-tracked 3D audio processing here; the head tracking itself is available |
 | Charging Case Sounds | Untested. Control command `0x31` is named "In-Case Tone" (LibrePods' tables), never reported and never sent by any project; iOS seems to set it on the case itself, over the case's own radio, and only while the case is awake |
 | **Controls & Gestures** | |
 | Press and hold action per bud (Listening Mode or Siri) | Control command `0x16` ("Click and Hold" in the apple-wireshark dissector): writing it from here changed nothing, and the AirPods use each Apple device's own choice. Siri has no counterpart here. The modes to cycle work (see Settings) |
 | Call controls (answer, mute, end) | Control command `0x24` (reported) |
-| Head Gestures | Needs the head tracking stream |
+| Head Gestures | Not yet: nod and shake show clearly in the head tracking stream |
 | Camera Remote | iOS only |
 | **Accessibility** | |
 | Headphone Accommodations | The AirPods send it at connect (`0x53`: 140 bytes, four sets of eight filter values, as in LibrePods' Android app); not parsed |
@@ -105,6 +106,8 @@ podsctl connect | disconnect
 podsctl rename <name>
 podsctl move-here               take the AirPods over from the other device
 podsctl forget                  unpair the AirPods and delete what podsd keeps about them
+podsctl headtracking [--rate N]  head motion as JSON lines until stopped (see Head tracking)
+podsctl headtracking --center    straight ahead is now
 ```
 
 `-d <address or name>` picks the AirPods; the default is the connected pair. `forget` takes
@@ -124,7 +127,7 @@ keeps the last one. A new `state` line comes on every change, and when podsd sta
              "case":{"level":99,"charging":false},"headphone":{"level":null,"charging":false}},
   "batterySource":"aacp",
   "ear":{"primary":"in-case","secondary":"in-case","inEar":false},
-  "listeningMode":"noise-cancellation","ownsAudio":false,
+  "listeningMode":"noise-cancellation","ownsAudio":false,"headTracking":false,
   "settings":{"conversation-awareness":false,"one-bud-anc":false,"press-speed":"default","…":"…"}}]}
 {"kind":"stemPress","address":"AA:BB:CC:DD:EE:FF","press":"double","bud":"left"}
 {"kind":"movedTo","address":"AA:BB:CC:DD:EE:FF","name":"another device","reversed":false}
@@ -164,6 +167,7 @@ Session bus, service `io.github.madeitdisfar.Podsd`.
 | `ListeningModes` | as | the modes `SetListeningMode` takes now: Off only with `allow-off-mode`; with one bud in an ear, noise cancellation and Adaptive only with `one-bud-anc` (as on iOS) |
 | `OtherDevice` | s | the other device sharing the AirPods, `""` when none. `iPhone`, `iPad` or `Mac` only when that device says what it is (smart routing messages); when it does not, it shows as `another device`. `MovedTo`'s name is the same |
 | `OwnsAudio` | b | this computer has the AirPods' audio (not the phone) |
+| `HeadTrackingActive` | b | the head motion stream runs for a client (`headTracking` in `podsctl watch`) |
 | `Reconnecting` | b | the AirPods let this computer go while another device had the audio (they do when the main bud leaves an ear) and podsd is connecting again, a few seconds; set in the same change that ends `Ready`, so a shell can keep showing the AirPods as they were. Clears once they're ready again or podsd gives up |
 | `Settings` | a{sv} | every setting podsd knows, by key (how it knows each: [Settings](#settings)) |
 
@@ -180,6 +184,8 @@ when the AirPods apply it:
 | `Connect()`, `Disconnect()` | through BlueZ |
 | `MoveHere()` | takes the AirPods over from the other device (see [Switching between devices](#switching-between-devices)) |
 | `Forget()` | unpairs the AirPods in BlueZ and deletes what podsd keeps about them; the object goes (`InterfacesRemoved`). They need pairing again |
+| `HeadTracking(u rate) → h` | a file descriptor streaming head motion, at most `rate` samples a second (`0`: all); see [Head tracking](#head-tracking) |
+| `CenterHeadTracking()` | straight ahead is wherever the head is now (fails if no stream runs) |
 
 Signal `MovedTo(s name, b reversed)`: another device took the AirPods; `reversed` when its
 user moved them back from this computer ("Move back" on its notice). Clients show a notice
@@ -252,6 +258,37 @@ four, so it needs the AirPods to have reported the equalizer first. Encodings fo
 LibrePods' Android app. Adding one
 is an entry in [`src/settings.rs`](src/settings.rs); clients pick it up from
 `DescribeSettings`.
+
+## Head tracking
+
+The buds' motion sensor gives the head's orientation, computed by the buds, about 100 times a
+second (AirPods Pro 3; the Pro 2 is said to work the same way). podsd turns it into a stream
+of JSON lines that any program can read: `HeadTracking(u rate)` returns a file descriptor,
+and `podsctl headtracking` prints the same stream.
+
+```json
+{"kind":"sample","t":1520,"yaw":24.6,"pitch":1.2,"roll":2.0,"quat":[0.977,0.012,0.009,0.213],"gyro":[1.1,-0.4,38.2],"state":"moving"}
+{"kind":"stopped","reason":"audio moved"}
+```
+
+- `yaw`, `pitch`, `roll`: degrees from straight ahead, in the head's own frame. Yaw: left
+  positive; pitch: up positive; roll: toward the right shoulder positive. `quat` is the same
+  turn as a quaternion (w, x, y, z); `gyro` the turn rate in °/s; `state` `still`,
+  `small-motion` or `moving`; `t` milliseconds since the stream started.
+- Straight ahead is where the head is when the stream starts; `CenterHeadTracking()` (or
+  `podsctl headtracking --center`) sets it again.
+- `rate` caps the samples a client gets; clients with different rates share one stream.
+- The buds stream only while a client holds a descriptor: closing it (or exiting) is enough.
+  podsd stops them when the last client goes and when it stops; if it crashes, the restarted
+  podsd stops a stream it finds.
+- Only the device that has the AirPods' audio can start it. While another device has it,
+  `HeadTracking()` fails (`MoveHere()` takes it; podsd doesn't by itself). The stream ends when
+  the audio moves away (`"reason":"audio moved"`) or the link drops (`"disconnected"`), with a
+  last `stopped` line; then the descriptor closes. It also closes without that line if podsd
+  goes away.
+
+Found with the help of [MousePods](https://github.com/starman-tech/mousepods) (the sensor
+service and its data layout) and LibrePods.
 
 ## Switching between devices
 

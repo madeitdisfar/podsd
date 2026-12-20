@@ -112,6 +112,9 @@ pub async fn start(hub: Hub, address: String) -> Option<Session> {
     if let Err(e) = aacp.send_notification_request().await {
         error!("Failed to request notifications: {}", e);
     }
+    // A head tracking stream survives the podsd that asked for it
+    let head = crate::headtracking::HeadTracker::new(hub.clone(), address.clone(), aacp.clone());
+    head.stop_leftover().await;
     if let Err(e) = aacp.send_some_packet().await {
         error!("Failed to send packet 0x29: {}", e);
     }
@@ -284,6 +287,7 @@ pub async fn start(hub: Hub, address: String) -> Option<Session> {
         let media = media.clone();
         let address = address.clone();
         let switcher = switcher.clone();
+        let head = head.clone();
         tasks.push(tokio::spawn(async move {
             let mut answer_mode = AnswerMode::default();
             loop {
@@ -303,6 +307,11 @@ pub async fn start(hub: Hub, address: String) -> Option<Session> {
                         continue;
                     }
                 };
+                // ~100 a second: straight to the clients
+                if let AACPEvent::HeadMotion(samples) = event {
+                    head.on_samples(samples).await;
+                    continue;
+                }
                 if let AACPEvent::Disconnected = event {
                     // Stopping the session aborts this task, so hand it off.
                     let hub = hub.clone();
@@ -319,7 +328,7 @@ pub async fn start(hub: Hub, address: String) -> Option<Session> {
     }
 
     drop(command_tx);
-    Some(Session { aacp, att, media, switcher: Some(switcher), tasks })
+    Some(Session { aacp, att, media, switcher: Some(switcher), head, tasks })
 }
 
 /// Opens the ATT channel if it isn't open, reading its settings as it
@@ -452,6 +461,12 @@ async fn handle_event(
                 }
             })
             .await;
+            // The AirPods end a head tracking stream as the audio leaves
+            if owns == Some(false)
+                && let Some(head) = hub.head(address).await
+            {
+                head.end("audio moved", false).await;
+            }
             if let Some(owns) = owns {
                 switcher.on_ownership(owns).await;
             }

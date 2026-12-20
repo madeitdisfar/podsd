@@ -74,6 +74,8 @@ pub struct DeviceState {
     /// is connecting again; an iPhone does this unseen, so shells can keep
     /// showing the AirPods meanwhile. Survives the disconnect.
     pub reconnecting: bool,
+    /// The AirPods' head motion stream runs for a client (headtracking.rs)
+    pub head_tracking: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -178,6 +180,7 @@ impl DeviceState {
         self.listening_mode.clear();
         self.owns_audio = false;
         self.other_device.clear();
+        self.head_tracking = false;
         self.settings.clear();
     }
 
@@ -210,6 +213,7 @@ impl DeviceState {
             ("OwnsAudio", Prop::B(self.owns_audio)),
             ("OtherDevice", Prop::S(self.other_device.clone())),
             ("Reconnecting", Prop::B(self.reconnecting)),
+            ("HeadTrackingActive", Prop::B(self.head_tracking)),
             ("Settings", Prop::Settings(self.settings.clone())),
         ]
     }
