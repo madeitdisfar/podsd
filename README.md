@@ -36,6 +36,7 @@ PipeWire 1.6 + WirePlumber.
 | Stem presses: play / pause, next, previous | The AirPods do it themselves over AVRCP, given `mpris-proxy` (see Install). `stemControl` instead has them report double / triple presses to podsd (`StemPress` signal), which skips tracks itself |
 | Keep the audio codec | Turns a switched-off audio profile back on, preferring AAC |
 | Head tracking | Head orientation and acceleration from the buds' motion sensor, ~100 samples a second, as a stream any client can read. See [Head tracking](#head-tracking) |
+| Spatial audio: Fixed, Head Tracked (WIP) | Stereo as two speakers in front of you in a room, as iOS's Spatialize Stereo, through a PipeWire filter in front of the AirPods; head tracked keeps them in place as you turn. No drift correction yet, and an iPhone also connected can take the head motion away. See [Spatial audio](#spatial-audio-wip) |
 
 Rows marked "LibrePods' logic" work but haven't been re-tested in every case here.
 
@@ -49,7 +50,7 @@ of working out its encoding.
 |---|---|
 | **Audio & Routing** | |
 | Personalized Volume adjusting the volume here | The setting works (`personalized-volume`), and with it on the AirPods send Adaptive Volume messages (`0x4C`), which no project has decoded yet. On an iPhone the host seems to do the adjusting; podsd doesn't, so the volume here stays as set |
-| Spatial Audio, Personalized Spatial Audio | Would need head-tracked 3D audio processing here; the head tracking itself is available |
+| Personalized Spatial Audio | Needs a head model measured from your own ears (iOS scans them); podsd uses a dummy head's |
 | Charging Case Sounds | Untested. Control command `0x31` is named "In-Case Tone" (LibrePods' tables), never reported and never sent by any project; iOS seems to set it on the case itself, over the case's own radio, and only while the case is awake |
 | **Controls & Gestures** | |
 | Press and hold action per bud (Listening Mode or Siri) | Control command `0x16` ("Click and Hold" in the apple-wireshark dissector): writing it from here changed nothing, and the AirPods use each Apple device's own choice. Siri has no counterpart here. The modes to cycle work (see Settings) |
@@ -91,6 +92,11 @@ podsctl status
 ./install.sh --uninstall
 ```
 
+For spatial audio, `install.sh` asks whether to download a better head model (the KU100, 38 MB
+from zenodo.org; see [Spatial audio](#spatial-audio-wip)); `--ku100` or `--no-ku100` answers
+ahead, and without a terminal it doesn't download. It checks the download against fixed
+checksums and installs only that one file.
+
 Logs: `journalctl --user -u podsd`. `podsd --debug` also logs the bytes of packets podsd doesn't
 understand, and the ATT channel's traffic.
 
@@ -109,6 +115,8 @@ podsctl forget                  unpair the AirPods and delete what podsd keeps a
 podsctl headtracking [--rate N]  head motion as JSON lines until stopped (see Head tracking)
 podsctl headtracking --center    straight ahead is now
 podsctl headtracking --opentrack [HOST:PORT]   send it to opentrack (see Head tracking)
+podsctl spatial [off|fixed|head-tracked]       spatial audio, saved for the pair (see Spatial audio)
+podsctl spatial center           head tracked: straight ahead is now
 ```
 
 `-d <address or name>` picks the AirPods; the default is the connected pair. `forget` takes
@@ -129,6 +137,7 @@ keeps the last one. A new `state` line comes on every change, and when podsd sta
   "batterySource":"aacp",
   "ear":{"primary":"in-case","primaryBud":"left","secondary":"in-case","inEar":false},
   "listeningMode":"noise-cancellation","ownsAudio":false,"headTracking":false,
+  "spatialAudio":{"mode":"head-tracked","state":"following","available":true,"reason":"","model":"ku100"},
   "settings":{"conversation-awareness":false,"one-bud-anc":false,"press-speed":"default","…":"…"}}]}
 {"kind":"stemPress","address":"AA:BB:CC:DD:EE:FF","press":"double","bud":"left"}
 {"kind":"movedTo","address":"AA:BB:CC:DD:EE:FF","name":"another device","reversed":false}
@@ -170,7 +179,11 @@ Session bus, service `io.github.madeitdisfar.Podsd`.
 | `ListeningModes` | as | the modes `SetListeningMode` takes now: Off only with `allow-off-mode`; with one bud in an ear, noise cancellation and Adaptive only with `one-bud-anc` (as on iOS) |
 | `OtherDevice` | s | the other device sharing the AirPods, `""` when none. `iPhone`, `iPad` or `Mac` only when that device says what it is (smart routing messages); when it does not, it shows as `another device`. `MovedTo`'s name is the same |
 | `OwnsAudio` | b | this computer has the AirPods' audio (not the phone) |
-| `HeadTrackingActive` | b | the head motion stream runs for a client (`headTracking` in `podsctl watch`) |
+| `HeadTrackingActive` | b | the head motion stream runs, for a client or for spatial audio (`headTracking` in `podsctl watch`) |
+| `SpatialAudio` | s | the mode, saved per pair: `off`, `fixed`, `head-tracked` (`spatialAudio.mode` in `watch`) |
+| `SpatialAudioState` | s | what it's doing now: `off` (not applied: off, disconnected, or it can't run), `fixed`, and while head tracked `following`, `holding` (the main AirPod is out) or `waiting` (nothing plays here, not worn, the audio is elsewhere, or no head motion comes); see [Spatial audio](#spatial-audio-wip) |
+| `SpatialAudioAvailable`, `SpatialAudioReason` | b, s | it can run here; if not, why (a missing package, WirePlumber older than 0.5, no head model) |
+| `SpatialAudioModel` | s | the head model it uses: `ku100` or `kemar` (`""` when unavailable) |
 | `Reconnecting` | b | the AirPods let this computer go while another device had the audio (they do when the main bud leaves an ear) and podsd is connecting again, a few seconds; set in the same change that ends `Ready`, so a shell can keep showing the AirPods as they were. Clears once they're ready again or podsd gives up |
 | `Settings` | a{sv} | every setting podsd knows, by key (how it knows each: [Settings](#settings)) |
 
@@ -189,6 +202,8 @@ when the AirPods apply it:
 | `Forget()` | unpairs the AirPods in BlueZ and deletes what podsd keeps about them; the object goes (`InterfacesRemoved`). They need pairing again |
 | `HeadTracking(u rate) → h` | a file descriptor streaming head motion, at most `rate` samples a second (`0`: all); see [Head tracking](#head-tracking) |
 | `CenterHeadTracking()` | straight ahead is wherever the head is now (fails if no stream runs) |
+| `SetSpatialAudio(s mode)` | `off`, `fixed` or `head-tracked`; fails if it can't run here (`SpatialAudioReason`) |
+| `CenterSpatialAudio()` | head tracked: straight ahead is wherever the head is now, for spatial audio only (apps' head tracking keeps its own); fails unless head tracked spatial audio is running (on and connected) |
 
 Signal `MovedTo(s name, b reversed)`: another device took the AirPods; `reversed` when its
 user moved them back from this computer ("Move back" on its notice). Clients show a notice
@@ -287,24 +302,30 @@ and `podsctl headtracking` prints the same stream.
 - The samples come from the main AirPod (`PrimaryBud`); podsd turns either bud's into the
   head's frame (the two are mirror images).
 - When the main AirPod comes out of an ear while the other stays in, the other one takes over:
-  a `handoff` line, a pause of 1-2 s with no samples, then samples again from the head's pose
-  before the AirPod started coming out (pitch and roll carry over closely; yaw assumes the head
-  held still, so it may be a few degrees off: recenter). The AirPods notice the bud is out
-  about a second late, so the samples move with the hand for that second. If the same AirPod
-  goes back in before the other takes over, its samples resume within 4 s. Taking out the
-  other AirPod changes nothing.
+  a `handoff` line, a pause with no samples (usually 1-2 s, up to 11 s seen), then samples
+  again from the head's pose before the AirPod started coming out (pitch and roll carry over
+  closely; yaw assumes the head held still, so it may be a few degrees off: recenter). The
+  AirPods notice the bud is out about a second late, so the samples move with the hand for that
+  second. If the same AirPod goes back in first, its samples resume once both report being in
+  an ear. No samples come in between, however long it takes; a recenter asked for meanwhile
+  applies at the first sample after. Taking out the other AirPod changes nothing.
 - Straight ahead is where the head is when the stream starts; `CenterHeadTracking()` (or
   `podsctl headtracking --center`) sets it again.
 - `rate` caps the samples a client gets; clients with different rates share one stream.
-- The buds stream only while a client holds a descriptor: closing it (or exiting) is enough.
-  podsd stops them when the last client goes and when it stops; if it crashes, the restarted
-  podsd stops a stream it finds.
+- The buds stream only while a client holds a descriptor (or head tracked spatial audio
+  follows the head): closing it (or exiting) is enough. podsd stops them when the last one goes
+  and when it stops; if it crashes, the restarted podsd stops a stream it finds. A client
+  joining a stream spatial audio already runs gets its own straight ahead and `t` from then.
 - Only the device that has the AirPods' audio can start it. While another device has it,
   `HeadTracking()` fails (`MoveHere()` takes it; podsd doesn't by itself). The stream ends when
   the audio moves away (`"reason":"audio moved"`; a moment away, as when the main AirPod comes
   out, doesn't count), no AirPod is in an ear (`"not worn"`) or the link drops
   (`"disconnected"`), with a last `stopped` line; then the descriptor closes. It also closes
   without that line if podsd goes away.
+- With an iPhone also connected, a change of main AirPod can hand the motion sensor to the
+  iPhone: when the iPhone rejoins right after it, the AirPods ignore this computer's requests,
+  and the samples stop without a `stopped` line, until the iPhone disconnects or the AirPods
+  reconnect (seen twice on AirPods Pro 3; podsd keeps asking and goes on by itself then).
 
 ### Games, through opentrack
 
@@ -329,6 +350,53 @@ head faces you, like a mirror image, so check directions in a game.
 
 Found with the help of [MousePods](https://github.com/starman-tech/mousepods) (the sensor
 service and its data layout) and LibrePods.
+
+## Spatial audio (WIP)
+
+As iOS's Spatialize Stereo: the two stereo channels play as two speakers 30° to either side in
+front of you, in a light room (early reflections and a short tail), through a head model
+(HRTF). Fixed keeps them in front of your face; head tracked keeps them where they are as you
+turn, tilt and roll, from the AirPods' head motion. `podsctl spatial fixed` (or
+`SetSpatialAudio`) turns it on; the mode is saved per pair.
+
+podsd runs it as a PipeWire filter (`pipewire -c`, a filter-chain with the sofa spatializer)
+that WirePlumber puts in front of the AirPods' A2DP output while they're connected. Apps go
+through it while the AirPods stay the default output, so the volume keys act on them as usual;
+calls (the headset profile) and other outputs stay plain. Turning it off or stopping podsd
+moves the apps straight to the AirPods without pausing them; if podsd crashes, the filter goes
+with it.
+
+- **Needs** PipeWire with its sofa plugin (Arch: `pipewire-audio` and `libmysofa`), WirePlumber
+  0.5 or newer, and a head model: libmysofa's MIT KEMAR, or the KU100 `install.sh` offers
+  (more realistic as the head turns). `SpatialAudioAvailable` / `SpatialAudioReason` say what's
+  missing. CPU: the filter about 4-9 % of one core while playing (more while turning), none
+  while paused; podsd itself about 2-3 % while head tracked follows the head.
+- **Tone:** each head model comes with a correction, measured from PipeWire's real output, so
+  spatial sounds at plain's level and close to its tone; sound below 120 Hz goes around the head
+  model. The corrections fit exactly the graph podsd builds.
+- **Head tracked:** it follows the head while sound plays here and the AirPods are worn and have
+  the audio. Straight ahead is where you look when it starts following: when it's turned on,
+  when playback starts after more than 10 s without, and on `podsctl spatial center`. It stops
+  following 10 s after playback stops; while not following, the sound glides back to straight
+  ahead. It has its own straight ahead: `podsctl headtracking --center` doesn't move it.
+- **Main AirPod out:** as in [Head tracking](#head-tracking), the pose is held until the other
+  AirPod takes over or the same one is back; after 30 s held, the sound glides to straight ahead
+  and follows afresh once the AirPods do (`SpatialAudioState` `holding`).
+
+Work in progress:
+- No drift correction yet: over a long session straight ahead can creep off; `podsctl spatial
+  center` sets it again.
+- With an iPhone also connected, the AirPods can stop sending head motion here after a change of
+  main AirPod (see [Head tracking](#head-tracking)); `SpatialAudioState` then reads `waiting`
+  while music plays, and the sound stays straight ahead until the iPhone disconnects or the
+  AirPods reconnect.
+- Not personalized (a dummy head's ears, not yours), and no Dolby Atmos / multichannel: stereo
+  only.
+
+Head models: SADIE II, subject D1 (Neumann KU 100), AudioLab, University of York, Apache License
+2.0 ([zenodo.org/records/12092466](https://zenodo.org/records/12092466)); MIT KEMAR (normal
+pinna), Bill Gardner and Keith Martin, MIT Media Lab, as shipped with libmysofa. The tone
+corrections in [`data/spatial`](data/spatial) are derived from them.
 
 ## Switching between devices
 

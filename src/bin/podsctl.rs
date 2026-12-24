@@ -10,7 +10,7 @@
 //!     "batterySource":"aacp","ear":{"primary":"in-ear","primaryBud":"left","secondary":"in-case","inEar":true},
 //!     "listeningMode":"noise-cancellation","ownsAudio":true,"caseOpen":false,"reconnecting":false,
 //!     "headTracking":false,
-//!     "spatialAudio":{"mode":"off","available":true,"reason":"","model":"ku100"},
+//!     "spatialAudio":{"mode":"off","state":"off","available":true,"reason":"","model":"ku100"},
 //!     "settings":{"one-bud-anc":false,…}}]}
 //!
 //! battery.case also has "live" (false: the last reading, kept while no bud is
@@ -92,8 +92,9 @@ enum Command {
         #[arg(long, value_name = "HOST:PORT", num_args = 0..=1, default_missing_value = "127.0.0.1:4242")]
         opentrack: Option<String>,
     },
-    /// Spatial audio: off, fixed or head-tracked (saved for these AirPods).
-    /// Without a mode: show it.
+    /// Spatial audio: off, fixed or head-tracked (saved for these AirPods);
+    /// `center`: straight ahead is where the head points now (head tracked).
+    /// Without either: show it.
     Spatial { mode: Option<String> },
 }
 
@@ -183,6 +184,8 @@ fn device_json(props: &Props) -> Json {
         // head model it uses, "ku100" or "kemar"
         "spatialAudio": {
             "mode": get(props, "SpatialAudio"),
+            // What it's doing: off, fixed, following, holding, waiting
+            "state": get(props, "SpatialAudioState"),
             "available": get(props, "SpatialAudioAvailable"),
             "reason": get(props, "SpatialAudioReason"),
             "model": get(props, "SpatialAudioModel"),
@@ -411,7 +414,14 @@ fn print_status(d: &Json) {
 /// "fixed (KU100)", or why it can't run
 fn spatial_line(s: &Json, mode: &str) -> String {
     if s["available"].as_bool() == Some(true) {
-        format!("{mode} ({})", s["model"].as_str().unwrap_or_default().to_uppercase())
+        let model = s["model"].as_str().unwrap_or_default().to_uppercase();
+        match s["state"].as_str() {
+            // Head tracked: what it's doing now
+            Some(state) if mode == "head-tracked" && !state.is_empty() && state != "off" => {
+                format!("{mode} ({model}), {state}")
+            }
+            _ => format!("{mode} ({model})"),
+        }
     } else {
         format!("{mode}, but it can't run here: {}", s["reason"].as_str().unwrap_or("?"))
     }
@@ -560,6 +570,9 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Command::Spatial { mode } => match mode {
+            Some(mode) if mode == "center" => {
+                call(&conn, path, "CenterSpatialAudio", &()).await?;
+            }
             Some(mode) => {
                 call(&conn, path, "SetSpatialAudio", &(mode,)).await?;
             }

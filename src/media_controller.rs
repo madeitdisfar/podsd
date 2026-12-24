@@ -1227,6 +1227,28 @@ pub fn local_audio_active_sync() -> bool {
     result
 }
 
+/// The sink `name` is playing (its state is "running": something plays into it)
+pub fn sink_running_sync(name: &str) -> bool {
+    let Some((mut mainloop, context)) = pulse_connect() else {
+        return false;
+    };
+    let running = Rc::new(RefCell::new(false));
+    let op = context.introspect().get_sink_info_by_name(name, {
+        let running = running.clone();
+        move |result| {
+            if let ListResult::Item(item) = result {
+                *running.borrow_mut() = item.state == libpulse_binding::def::SinkState::Running;
+            }
+        }
+    });
+    while op.get_state() == OperationState::Running {
+        mainloop.iterate(false);
+    }
+    mainloop.quit(Retval(0));
+    let result = *running.borrow();
+    result
+}
+
 /// MPRIS players reporting Playing now (to resume them after a switch)
 pub fn playing_players_sync() -> Vec<String> {
     let Ok(conn) = Connection::new_session() else {

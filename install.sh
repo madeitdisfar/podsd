@@ -3,8 +3,8 @@
 #   ~/.local/bin/{podsd,podsctl}
 #   ~/.config/systemd/user/podsd.service
 #   ~/.local/share/dbus-1/services/io.github.madeitdisfar.Podsd.service (D-Bus activation)
-# Then starts it now and at every login. `./install.sh --uninstall` removes it all
-# (the saved devices file in ~/.local/share/podsd is kept).
+# Then starts it now and at every login. `./install.sh --uninstall` removes it all,
+# the KU100 below too (the saved devices file in ~/.local/share/podsd is kept).
 #
 # It also offers SADIE II's KU100 head model for spatial audio (38 MB from
 # zenodo.org, Apache-2.0), into ~/.local/share/podsd/hrtf. Without it, spatial

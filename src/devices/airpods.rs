@@ -510,6 +510,12 @@ async fn handle_event(
             {
                 // The main AirPod (first) came out, another is still in
                 head.main_out();
+            } else if new.len() >= 2
+                && new.iter().all(|e| *e == EarDetectionStatus::InEar)
+                && let Some(head) = hub.head(address).await
+            {
+                // Both in: if the main AirPod was out, the same one is back
+                head.both_in();
             }
             // The AirPods' own Automatic Ear Detection setting turns this off,
             // as on iOS (pause / resume stop there too). The AirPods never report

@@ -8,12 +8,16 @@
 //! AirPods' output the filter is idle, and it goes back in front of them when
 //! they return.
 //!
+//! Head tracked, `track()` turns the sources against the head's turn from
+//! its own straight ahead (HeadTracker::subscribe), while sound plays here.
+//!
 //! The tone corrections (data/spatial) were measured for exactly this graph:
 //! the head models, the room and the bass crossover below go with them.
 
+use crate::headtracking::{Motion, conj, rotate};
 use log::{info, warn};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The modes, as on iOS
 pub const MODES: [&str; 3] = ["off", "fixed", "head-tracked"];
@@ -427,19 +431,322 @@ async fn move_apps_off(name: &str) -> Option<u32> {
     Some(id)
 }
 
+// Head tracked: the speakers and the room stay where they were as the head
+// turns. Each source's direction from the head is the room's direction
+// turned back by the head's turn from straight ahead; the filter's
+// spatializers are set to those, all in one `pw-cli set-param` (~6 ms).
+
+const IDENTITY: [f64; 4] = [1.0, 0.0, 0.0, 0.0];
+/// Updates at most this often (≤30 a second, as tested 12-22)
+const TICK: Duration = Duration::from_millis(33);
+/// The smallest turn worth an update: each one rebuilds the filters
+const STEP_DEG: f64 = 1.0;
+/// Without the head's motion, the sound glides back to straight ahead at
+/// this much per update (~180°/s)
+const GLIDE_DEG: f64 = 6.0;
+/// The head's stream keeps running this long after playback stops: a pause
+/// or a gap between tracks doesn't stop it (nor re-center at the next start)
+const IDLE_HOLD: Duration = Duration::from_secs(10);
+/// No head motion for this long while playing: the AirPods are asked again,
+/// then after twice as long each time, up to STALL_MAX. Once (12-24) they
+/// ignored every request until they reconnected.
+const STALL: Duration = Duration::from_secs(2);
+const STALL_MAX: Duration = Duration::from_secs(60);
+/// After a failed subscription
+const RETRY: Duration = Duration::from_secs(5);
+
+/// The angle between two turns, degrees
+fn angle_between(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let dot: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    2.0 * dot.abs().min(1.0).acos().to_degrees()
+}
+
+/// From a toward b, at most `deg`
+fn toward(a: [f64; 4], b: [f64; 4], deg: f64) -> [f64; 4] {
+    let total = angle_between(a, b);
+    if total <= deg {
+        return b;
+    }
+    let t = deg / total;
+    let mut dot: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let b = if dot < 0.0 {
+        dot = -dot;
+        b.map(|v| -v)
+    } else {
+        b
+    };
+    let theta = dot.min(1.0).acos();
+    let (wa, wb) = (((1.0 - t) * theta).sin() / theta.sin(), (t * theta).sin() / theta.sin());
+    [0, 1, 2, 3].map(|i| wa * a[i] + wb * b[i])
+}
+
+/// Where a source at (azimuth, elevation) from straight ahead is from the
+/// head, turned by `turn` (head frame: x forward, y left, z up; azimuth
+/// counter-clockwise, as in SOFA files)
+pub fn direction(turn: [f64; 4], azimuth: f64, elevation: f64) -> (f64, f64) {
+    let (a, e) = (azimuth.to_radians(), elevation.to_radians());
+    let [x, y, z] = rotate(conj(turn), [e.cos() * a.cos(), e.cos() * a.sin(), e.sin()]);
+    let round = |v: f64| (v * 10.0).round() / 10.0;
+    (round(wrap(y.atan2(x).to_degrees())) % 360.0, round(z.clamp(-1.0, 1.0).asin().to_degrees()))
+}
+
+/// Every spatializer's controls for the head turned by `turn`
+fn controls(turn: [f64; 4]) -> String {
+    sources()
+        .iter()
+        .map(|s| {
+            let (az, el) = direction(turn, s.azimuth, s.elevation);
+            format!("\"{n}:Azimuth\" {az:.1} \"{n}:Elevation\" {el:.1}", n = s.node)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// pw-cli exits 0 even for a node that isn't there: only a failure to run
+/// it shows. The node lives as long as the filter's process, and track()
+/// starts again with each process.
+async fn apply(node: u32, turn: [f64; 4]) -> bool {
+    tokio::process::Command::new("pw-cli")
+        .args(["set-param", &node.to_string(), "Props", &format!("{{ params = [ {} ] }}", controls(turn))])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+}
+
+/// What the hub asks of a running filter
+#[derive(Clone, Copy, Default)]
+struct Control {
+    /// Head tracked (else fixed)
+    tracked: bool,
+    /// Counts manual centerings
+    center: u32,
+}
+
+/// After this long holding the pose (the main AirPod out, no other taking
+/// over), the sound glides to straight ahead, and following starts afresh
+/// (straight ahead: where the head points then)
+const LONG_HOLD: Duration = Duration::from_secs(30);
+
+/// Spatial audio's hold on the head's stream: letting it go stops the
+/// stream (unless clients use it) right away
+struct Subscription {
+    head: crate::headtracking::HeadTracker,
+    rx: tokio::sync::watch::Receiver<Option<Motion>>,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let head = self.head.clone();
+        // The receiver goes first, so the tracker sees it closed
+        let (_, closed) = tokio::sync::watch::channel(None);
+        drop(std::mem::replace(&mut self.rx, closed));
+        // (Without a runtime, podsd is exiting: the stream is stopped anyway)
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { head.unsubscribe().await });
+        }
+    }
+}
+
+/// What spatial audio is doing (SpatialAudioState): "off" (not applied:
+/// the mode is off, or the filter isn't running), "fixed", and while head
+/// tracked: "following" the head, "holding" (the main AirPod is out; the
+/// sound keeps its place until another takes over or it's back), "waiting"
+/// (nothing plays here, the AirPods aren't worn or the audio is elsewhere;
+/// the sound is straight ahead). The last three are head tracked's own.
+pub const STATES: [&str; 5] = ["off", "fixed", "following", "holding", "waiting"];
+
+async fn report(hub: &crate::hub::Hub, address: &str, state: &'static str) {
+    hub.update(address, |s| s.spatial_state = state.to_string()).await;
+}
+
+/// Head tracked: follows the head while sound goes through the filter (and
+/// the AirPods have the audio and are worn), glides back to straight ahead
+/// otherwise. Each start of the head's stream is straight ahead.
+async fn track(hub: crate::hub::Hub, address: String, mut ctl: tokio::sync::watch::Receiver<Control>) -> std::convert::Infallible {
+    let name = node_name(&address);
+    let mut node: Option<u32> = None;
+    let mut next_lookup = Instant::now();
+    let mut sub: Option<Subscription> = None;
+    let mut subscribed_at = Instant::now();
+    // Asking again after a stall: when last, and how long until the next
+    let mut nudged_at: Option<Instant> = None;
+    let mut nudge_wait = STALL;
+    let mut applied = IDENTITY;
+    let mut playing_checks = 0u32;
+    let mut idle_since: Option<Instant> = None;
+    let mut retry_at: Option<Instant> = None;
+    let mut centered = ctl.borrow().center;
+    // Motion from before this is stale (a centering was asked for)
+    let mut fresh_after: Option<Instant> = None;
+    let mut hold_since: Option<Instant> = None;
+    let mut long_hold = false;
+    let mut reported: Option<&'static str> = None;
+    let mut next_check = Instant::now();
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let now = Instant::now();
+        // The stream ended (not worn, the audio moved, the link dropped...):
+        // the checks below start it again when they can
+        if sub.as_ref().is_some_and(|s| s.rx.has_changed().is_err()) {
+            sub = None;
+            info!("{}: spatial audio: the head's motion stopped", address);
+        }
+        let control = *ctl.borrow_and_update();
+        if now >= next_check {
+            next_check = now + Duration::from_secs(1);
+            let playing = control.tracked && {
+                let name = name.clone();
+                tokio::task::spawn_blocking(move || crate::media_controller::sink_running_sync(&name))
+                    .await
+                    .unwrap_or(false)
+            };
+            // Two checks in a row: not for a notification's ding
+            playing_checks = if playing { playing_checks + 1 } else { 0 };
+            if playing {
+                idle_since = None;
+            } else {
+                idle_since.get_or_insert(now);
+            }
+            let ready = control.tracked
+                && hub.state(&address).await.is_some_and(|s| s.connected && s.owns_audio && s.in_ear());
+            let held = sub.is_some() && idle_since.is_none_or(|t| now.duration_since(t) < IDLE_HOLD);
+            let want = ready && (playing_checks >= 2 || held);
+            if want && sub.is_none() && retry_at.is_none_or(|t| now >= t) {
+                if let Some(head) = hub.head(&address).await {
+                    match head.subscribe().await {
+                        Ok(rx) => {
+                            sub = Some(Subscription { head, rx });
+                            subscribed_at = now;
+                            nudged_at = None;
+                            nudge_wait = STALL;
+                            fresh_after = None;
+                            retry_at = None;
+                            info!("{}: spatial audio follows the head (straight ahead: where it points now)", address);
+                        }
+                        Err(e) => {
+                            warn!("{}: spatial audio: starting the head's motion failed: {}", address, e);
+                            retry_at = Some(now + RETRY);
+                        }
+                    }
+                }
+            } else if !want && sub.take().is_some() {
+                // The tracker stops the stream unless clients use it
+                info!("{}: spatial audio stops following the head", address);
+            }
+            // The AirPods went quiet without a word (during a hold the
+            // samples are podsd's to skip): ask them again, less and less often
+            if let Some(s) = &sub {
+                let last_motion = s.rx.borrow().map(|m| m.at).unwrap_or(subscribed_at);
+                if nudged_at.is_some_and(|t| last_motion > t) {
+                    info!("{}: spatial audio: head motion is back", address);
+                    nudged_at = None;
+                    nudge_wait = STALL;
+                }
+                let since = last_motion.max(nudged_at.unwrap_or(subscribed_at));
+                if playing && !s.head.holding() && now.duration_since(since) > nudge_wait {
+                    if nudged_at.is_none() {
+                        warn!("{}: spatial audio: no head motion for {} s; asking again (then less often)", address, STALL.as_secs());
+                    } else {
+                        log::debug!("{}: spatial audio: still no head motion; asking again", address);
+                    }
+                    s.head.nudge().await;
+                    nudged_at = Some(now);
+                    nudge_wait = (nudge_wait * 2).min(STALL_MAX);
+                }
+            }
+        }
+        // The main AirPod out: hold; held long, straight ahead, and afresh
+        // once it ends (a centering asked for now applies at its first sample)
+        let holding = sub.as_ref().is_some_and(|s| s.head.holding());
+        if holding {
+            let since = *hold_since.get_or_insert(now);
+            if !long_hold && now.duration_since(since) >= LONG_HOLD {
+                long_hold = true;
+                if let Some(s) = &sub {
+                    s.head.center_spatial();
+                }
+                fresh_after = Some(now);
+                info!("{}: spatial audio: held {} s; straight ahead until the AirPods follow again", address, LONG_HOLD.as_secs());
+            }
+        } else {
+            hold_since = None;
+            long_hold = false;
+        }
+        if control.center != centered {
+            centered = control.center;
+            if let Some(s) = &sub
+                && s.head.center_spatial()
+            {
+                fresh_after = Some(now);
+            }
+        }
+        let target = if long_hold && holding {
+            None
+        } else {
+            sub.as_ref()
+                .and_then(|s| *s.rx.borrow())
+                .filter(|m| fresh_after.is_none_or(|t| m.at > t))
+                .map(|m| m.turn)
+        };
+        // Stale motion after a centering: stay put until the new straight
+        // ahead's first sample
+        let stale = target.is_none() && sub.is_some() && !(long_hold && holding);
+        let next = match target {
+            Some(turn) => turn,
+            None if stale => applied,
+            None => toward(applied, IDENTITY, GLIDE_DEG),
+        };
+        let delta = angle_between(applied, next);
+        if delta >= STEP_DEG || (target.is_none() && delta > 0.0) {
+            if node.is_none() && now >= next_lookup {
+                next_lookup = now + Duration::from_secs(1);
+                node = find_node(&name).await.map(|(id, _)| id);
+            }
+            if let Some(id) = node
+                && apply(id, next).await
+            {
+                applied = next;
+            }
+        }
+        // Following only while the head's motion comes in
+        let moving = sub.as_ref().is_some_and(|s| {
+            let last = s.rx.borrow().map(|m| m.at).unwrap_or(subscribed_at);
+            now.duration_since(last) <= STALL
+        });
+        let state = match () {
+            _ if !control.tracked => "fixed",
+            _ if holding => "holding",
+            _ if moving => "following",
+            _ => "waiting",
+        };
+        if reported != Some(state) {
+            reported = Some(state);
+            report(&hub, &address, state).await;
+        }
+    }
+}
+
 /// How many times a filter that stopped by itself is started again
 const RESTARTS: u32 = 3;
 
 /// The running filter for one pair of AirPods
 pub struct Runner {
     pub model: &'static str,
+    ctl: tokio::sync::watch::Sender<Control>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Runner {
-    pub fn start(address: &str, model: HeadModel) -> Runner {
+    /// `tracked`: head tracked, else fixed
+    pub fn start(address: &str, model: HeadModel, hub: crate::hub::Hub, tracked: bool) -> Runner {
         let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let (ctl, ctl_rx) = tokio::sync::watch::channel(Control { tracked, center: 0 });
         let address = address.to_string();
         let name = model.name;
         let task = tokio::spawn(async move {
@@ -447,6 +754,7 @@ impl Runner {
                 Ok(conf) => conf,
                 Err(e) => {
                     warn!("{}: spatial audio: writing its files failed: {}", address, e);
+                    report(&hub, &address, "off").await;
                     return;
                 }
             };
@@ -455,6 +763,7 @@ impl Runner {
                     Ok(child) => child,
                     Err(e) => {
                         warn!("{}: spatial audio: starting PipeWire's filter failed: {}", address, e);
+                        report(&hub, &address, "off").await;
                         return;
                     }
                 };
@@ -464,6 +773,7 @@ impl Runner {
                 let ended = tokio::select! {
                     status = child.wait() => Some(status),
                     _ = &mut stopped => None,
+                    never = track(hub.clone(), address.clone(), ctl_rx.clone()) => match never {},
                 };
                 match ended {
                     None => {
@@ -480,6 +790,7 @@ impl Runner {
                         let status = status.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string());
                         if attempt == RESTARTS {
                             warn!("{}: spatial audio's filter stopped ({}); giving up", address, status);
+                            report(&hub, &address, "off").await;
                             return;
                         }
                         warn!("{}: spatial audio's filter stopped ({}); starting it again", address, status);
@@ -491,7 +802,17 @@ impl Runner {
                 }
             }
         });
-        Runner { model: name, stop: Some(stop), task }
+        Runner { model: name, ctl, stop: Some(stop), task }
+    }
+
+    /// Head tracked or fixed, without restarting the filter
+    pub fn set_tracked(&self, tracked: bool) {
+        self.ctl.send_if_modified(|c| std::mem::replace(&mut c.tracked, tracked) != tracked);
+    }
+
+    /// Straight ahead is where the head points now (head tracked)
+    pub fn center(&self) {
+        self.ctl.send_modify(|c| c.center = c.center.wrapping_add(1));
     }
 
     pub async fn stop(mut self) {
@@ -597,6 +918,53 @@ mod tests {
             // RIFF, fmt, fact and data headers: 56 bytes
             assert_eq!(data.len(), 56 + samples * 4);
         }
+    }
+
+    fn close(a: (f64, f64), b: (f64, f64)) -> bool {
+        let daz = ((a.0 - b.0 + 540.0) % 360.0 - 180.0).abs();
+        daz < 0.11 && (a.1 - b.1).abs() < 0.11
+    }
+
+    fn about(axis: [f64; 3], deg: f64) -> [f64; 4] {
+        let h = deg.to_radians() / 2.0;
+        [h.cos(), axis[0] * h.sin(), axis[1] * h.sin(), axis[2] * h.sin()]
+    }
+
+    #[test]
+    fn sources_stay_put_as_the_head_turns() {
+        // Straight ahead: unchanged
+        assert!(close(direction(IDENTITY, 30.0, 0.0), (30.0, 0.0)));
+        assert!(close(direction(IDENTITY, 330.0, -30.0), (330.0, -30.0)));
+        // Turned 90° left (yaw left positive): the left speaker 60° to the
+        // right, the right one 120° to the right (behind)
+        let left = about([0.0, 0.0, 1.0], 90.0);
+        assert!(close(direction(left, 30.0, 0.0), (300.0, 0.0)));
+        assert!(close(direction(left, 330.0, 0.0), (240.0, 0.0)));
+        // Looking up 20° (nose up: about +y by -20°): what was level is below
+        let up = about([0.0, 1.0, 0.0], -20.0);
+        assert!(close(direction(up, 0.0, 0.0), (0.0, -20.0)));
+        assert!(close(direction(up, 0.0, 40.0), (0.0, 20.0)));
+        // Head tilted toward the right shoulder (about +x, the left ear up):
+        // a source to the left is now below the ears' level, one to the
+        // right above it
+        let tilt = about([1.0, 0.0, 0.0], 30.0);
+        assert!(close(direction(tilt, 90.0, 0.0), (90.0, -30.0)));
+        assert!(close(direction(tilt, 270.0, 0.0), (270.0, 30.0)));
+    }
+
+    #[test]
+    fn the_glide_and_the_threshold() {
+        let left = about([0.0, 0.0, 1.0], 40.0);
+        assert!((angle_between(IDENTITY, left) - 40.0).abs() < 1e-9);
+        let step = toward(left, IDENTITY, GLIDE_DEG);
+        assert!((angle_between(left, step) - GLIDE_DEG).abs() < 1e-6);
+        assert!((angle_between(step, IDENTITY) - 34.0).abs() < 1e-6);
+        assert_eq!(toward(about([0.0, 0.0, 1.0], 3.0), IDENTITY, GLIDE_DEG), IDENTITY);
+        // q and -q are the same turn
+        assert!(angle_between(left, left.map(|v| -v)) < 1e-6);
+        let c = controls(left);
+        assert!(c.contains(r#""spL:Azimuth" 350.0 "spL:Elevation" 0.0"#), "{c}");
+        assert_eq!(c.matches("Azimuth").count(), 10);
     }
 
     #[test]

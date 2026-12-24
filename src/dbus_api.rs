@@ -248,6 +248,13 @@ impl DeviceIface {
     async fn spatial_audio_model(&self) -> String {
         self.st().await.spatial_model
     }
+    /// What it's doing now: "off" (not applied), "fixed", or while head
+    /// tracked "following", "holding" (the main AirPod is out) or "waiting"
+    /// (nothing plays here, not worn, or the audio is elsewhere)
+    #[zbus(property)]
+    async fn spatial_audio_state(&self) -> String {
+        self.st().await.spatial_state
+    }
 
     /// Takes the AirPods over from the other device (Move back, "Use here")
     async fn move_here(&self) -> fdo::Result<()> {
@@ -462,9 +469,6 @@ impl DeviceIface {
                 crate::spatial::MODES.join(", ")
             )));
         }
-        if mode == "head-tracked" {
-            return Err(fdo::Error::Failed("Head tracked spatial audio isn't there yet; \"fixed\" is".into()));
-        }
         if mode != "off"
             && let Err(reason) = crate::spatial::check().await
         {
@@ -475,6 +479,16 @@ impl DeviceIface {
         self.hub.update(&self.address, |s| s.spatial_audio = mode).await;
         self.hub.spatial_sync(&self.address).await;
         Ok(())
+    }
+
+    /// Head tracked spatial audio: straight ahead is where the head points
+    /// now (it also is at every start of playback, after 10 s without).
+    async fn center_spatial_audio(&self) -> fdo::Result<()> {
+        if self.hub.spatial_center(&self.address).await {
+            Ok(())
+        } else {
+            Err(fdo::Error::Failed("Spatial audio isn't running head tracked".into()))
+        }
     }
 
     /// Asks BlueZ to connect the AirPods.

@@ -1,5 +1,6 @@
 //! Head tracking: the AirPods' head motion (SensorDataWX service 16,
-//! "devmotion6") streamed to clients as JSON lines.
+//! "devmotion6") streamed to clients as JSON lines, and to spatial audio
+//! (`subscribe`), each with its own straight ahead.
 //!
 //! The AirPods carry it in AACP opcode `0x17` messages addressed to
 //! `0x100000`, with a protobuf body: we ask with `f1` seq, `f8{f1 service,
@@ -29,9 +30,6 @@ const INTERVAL_US: u32 = 10_000;
 const EAR_LAG: std::time::Duration = std::time::Duration::from_millis(1600);
 /// Poses kept for that
 const HISTORY: std::time::Duration = std::time::Duration::from_secs(3);
-/// With the main AirPod out and no new one announced in this long, the same
-/// one is back: its samples go on
-const FROZEN_MAX: std::time::Duration = std::time::Duration::from_secs(4);
 /// How long the audio may be away before a stream counts as ended
 const AUDIO_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 /// Undelivered output kept per client; beyond it, samples are skipped
@@ -199,7 +197,7 @@ fn angles([w, x, y, z]: [f64; 4]) -> [f64; 3] {
 }
 
 /// a × b
-fn mul([aw, ax, ay, az]: [f64; 4], [bw, bx, by, bz]: [f64; 4]) -> [f64; 4] {
+pub fn mul([aw, ax, ay, az]: [f64; 4], [bw, bx, by, bz]: [f64; 4]) -> [f64; 4] {
     [
         aw * bw - ax * bx - ay * by - az * bz,
         aw * bx + ax * bw + ay * bz - az * by,
@@ -208,7 +206,7 @@ fn mul([aw, ax, ay, az]: [f64; 4], [bw, bx, by, bz]: [f64; 4]) -> [f64; 4] {
     ]
 }
 
-fn conj([w, x, y, z]: [f64; 4]) -> [f64; 4] {
+pub fn conj([w, x, y, z]: [f64; 4]) -> [f64; 4] {
     [w, -x, -y, -z]
 }
 
@@ -267,7 +265,7 @@ impl Center {
 }
 
 /// v turned by q
-fn rotate(q: [f64; 4], [x, y, z]: [f64; 3]) -> [f64; 3] {
+pub fn rotate(q: [f64; 4], [x, y, z]: [f64; 3]) -> [f64; 3] {
     let [_, a, b, c] = mul(mul(q, [0.0, x, y, z]), conj(q));
     [a, b, c]
 }
@@ -349,22 +347,90 @@ impl Client {
     }
 }
 
+/// One "straight ahead" and the head's turn from it. Clients share one;
+/// spatial audio has its own, so neither one's centering moves the other's.
 #[derive(Default)]
-struct Inner {
-    clients: Vec<Client>,
-    running: bool,
+struct Frame {
     /// The next sample becomes straight ahead
     recenter: bool,
     center: Option<Center>,
-    /// The right AirPod streams (PrimaryBud), as of the last center
-    right: bool,
-    /// The next sample comes from a new bud: carry the pose over
-    handoff: bool,
     /// The head's last turn from straight ahead
     last_turn: Option<[f64; 4]>,
     /// Recent turns, to find the head's pose from before the main AirPod
     /// started coming out
     history: std::collections::VecDeque<(std::time::Instant, [f64; 4])>,
+}
+
+impl Frame {
+    fn reset(&mut self) {
+        *self = Frame { recenter: true, ..Default::default() };
+    }
+
+    /// The center for this sample (carried over to a new bud on a handoff),
+    /// and the head's turn from it
+    fn step(&mut self, quat: [f64; 4], handoff: bool, right: bool) -> (Center, [f64; 4], [f64; 3]) {
+        // A centering asked for during a hold is newer than the pose a
+        // handoff would carry over: it wins
+        if self.recenter || self.center.is_none() {
+            self.center = Some(Center::at(quat, right));
+            self.recenter = false;
+        } else if handoff {
+            self.center = Some(match self.last_turn {
+                Some(turn) => Center::carried(quat, turn, right),
+                None => Center::at(quat, right),
+            });
+        }
+        let center = self.center.expect("set above");
+        let (q, angles) = center.relative(quat);
+        self.last_turn = Some(q);
+        let now = std::time::Instant::now();
+        self.history.push_back((now, q));
+        while self.history.front().is_some_and(|(t, _)| now.duration_since(*t) > HISTORY) {
+            self.history.pop_front();
+        }
+        (center, q, angles)
+    }
+
+    fn center_due(&self) -> bool {
+        self.recenter || self.center.is_none()
+    }
+
+    /// The pose from before the main AirPod started coming out (`now`)
+    fn hold(&mut self, now: std::time::Instant) {
+        let before = self
+            .history
+            .iter()
+            .rev()
+            .find(|(t, _)| now.duration_since(*t) >= EAR_LAG)
+            .or(self.history.front())
+            .map(|(_, q)| *q);
+        if before.is_some() {
+            self.last_turn = before;
+        }
+    }
+}
+
+/// The head's turn from spatial audio's straight ahead, as of `at`
+#[derive(Clone, Copy, Debug)]
+pub struct Motion {
+    /// w, x, y, z in the head's frame (x forward, y left, z up)
+    pub turn: [f64; 4],
+    pub at: std::time::Instant,
+}
+
+#[derive(Default)]
+struct Inner {
+    clients: Vec<Client>,
+    running: bool,
+    /// The clients' straight ahead
+    apps: Frame,
+    /// Spatial audio's subscription (subscribe) and its straight ahead
+    spatial: Option<tokio::sync::watch::Sender<Option<Motion>>>,
+    spatial_frame: Frame,
+    /// The right AirPod streams (PrimaryBud), as of the last center
+    right: bool,
+    /// The next sample comes from a new bud: carry the pose over
+    handoff: bool,
     /// The main AirPod is out of its ear: its samples are a hand's, not the
     /// head's, so none go out until the next one takes over
     frozen: Option<std::time::Instant>,
@@ -375,7 +441,7 @@ struct Inner {
 }
 
 /// One session's head tracking: the AirPods' stream runs while a client
-/// holds a descriptor from `open`
+/// holds a descriptor from `open`, or spatial audio a subscription
 #[derive(Clone)]
 pub struct HeadTracker {
     inner: Arc<Mutex<Inner>>,
@@ -418,6 +484,82 @@ impl HeadTracker {
         self.hub.update(&self.address, |s| s.head_tracking = running).await;
     }
 
+    /// Starts the AirPods' stream with everything fresh
+    async fn start(&self) -> std::io::Result<()> {
+        {
+            let mut inner = self.lock();
+            inner.apps.reset();
+            inner.spatial_frame.reset();
+            inner.handoff = false;
+            inner.frozen = None;
+            inner.start_ns = None;
+        }
+        if !self.ask(INTERVAL_US).await {
+            let mut inner = self.lock();
+            inner.clients.clear();
+            inner.spatial = None;
+            return Err(std::io::Error::other("sending to the AirPods failed"));
+        }
+        info!("{}: head tracking started", self.address);
+        self.set_running(true).await;
+        Ok(())
+    }
+
+    /// Spatial audio's subscription: the head's turn from its own straight
+    /// ahead, which is where the head points at the next sample. The stream
+    /// runs while it holds the receiver (or clients are connected); the
+    /// sender drops as the stream ends.
+    pub async fn subscribe(&self) -> std::io::Result<tokio::sync::watch::Receiver<Option<Motion>>> {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let start = {
+            let mut inner = self.lock();
+            inner.spatial = Some(tx);
+            inner.spatial_frame.reset();
+            !inner.running
+        };
+        if start {
+            self.start().await?;
+        }
+        Ok(rx)
+    }
+
+    /// Spatial audio let its subscription go: without clients the stream
+    /// stops now, not at the next sample (none may come: the AirPods can
+    /// stop sending without a word, 12-24). A newer subscription is kept.
+    pub async fn unsubscribe(&self) {
+        let stop = {
+            let mut inner = self.lock();
+            if inner.spatial.as_ref().is_some_and(|tx| tx.is_closed()) {
+                inner.spatial = None;
+            }
+            inner.running && inner.spatial.is_none() && inner.clients.is_empty()
+        };
+        if stop {
+            self.lock().stray_stop = Some(std::time::Instant::now());
+            self.ask(0).await;
+            info!("{}: head tracking stopped: no clients left", self.address);
+            self.set_running(false).await;
+        }
+    }
+
+    /// Asks the AirPods for the stream again (it went quiet without a word)
+    pub async fn nudge(&self) {
+        if self.lock().running {
+            self.ask(INTERVAL_US).await;
+        }
+    }
+
+    /// Spatial audio's straight ahead is wherever the head is at the next
+    /// sample. False if it isn't subscribed.
+    pub fn center_spatial(&self) -> bool {
+        let mut inner = self.lock();
+        let on = inner.running && inner.spatial.is_some();
+        if on {
+            inner.spatial_frame.recenter = true;
+        }
+        on
+    }
+
     /// A new client: the descriptor it reads samples from, at most `rate` a
     /// second (0: all). Starts the AirPods' stream for the first one.
     pub async fn open(&self, rate: u32) -> std::io::Result<std::os::fd::OwnedFd> {
@@ -426,6 +568,12 @@ impl HeadTracker {
         theirs.shutdown(std::net::Shutdown::Write)?;
         let start = {
             let mut inner = self.lock();
+            // The first client while spatial audio alone runs the stream:
+            // straight ahead and `t` start now for it, as with a new stream
+            if inner.running && inner.clients.is_empty() {
+                inner.apps.reset();
+                inner.start_ns = None;
+            }
             inner.clients.push(Client {
                 stream: ours,
                 every_ns: if rate == 0 { 0 } else { 1_000_000_000 / rate as u64 },
@@ -435,22 +583,7 @@ impl HeadTracker {
             !inner.running
         };
         if start {
-            {
-                let mut inner = self.lock();
-                inner.recenter = true;
-                inner.handoff = false;
-                inner.center = None;
-                inner.last_turn = None;
-                inner.history.clear();
-                inner.frozen = None;
-                inner.start_ns = None;
-            }
-            if !self.ask(INTERVAL_US).await {
-                self.lock().clients.clear();
-                return Err(std::io::Error::other("sending to the AirPods failed"));
-            }
-            info!("{}: head tracking started", self.address);
-            self.set_running(true).await;
+            self.start().await?;
         }
         Ok(theirs.into())
     }
@@ -459,7 +592,7 @@ impl HeadTracker {
     /// nothing is running.
     pub fn center(&self) -> bool {
         let mut inner = self.lock();
-        inner.recenter = inner.running;
+        inner.apps.recenter = inner.running;
         inner.running
     }
 
@@ -488,7 +621,7 @@ impl HeadTracker {
         // Which bud streams sets the frame: looked up when a center is due
         let center_due = {
             let inner = self.lock();
-            inner.recenter || inner.handoff || inner.center.is_none()
+            inner.handoff || inner.apps.center_due() || (inner.spatial.is_some() && inner.spatial_frame.center_due())
         };
         if center_due {
             let right = self.hub.state(&self.address).await.is_some_and(|s| s.primary_bud == "right");
@@ -499,34 +632,27 @@ impl HeadTracker {
             if !inner.running {
                 return;
             }
-            if inner.frozen.is_some_and(|t| t.elapsed() >= FROZEN_MAX) && !inner.handoff {
-                inner.frozen = None;
-            }
             for s in samples.iter().filter(|s| !blank(s)) {
                 if inner.frozen.is_some() && !inner.handoff {
                     continue;
                 }
-                if inner.handoff {
+                let handoff = inner.handoff;
+                if handoff {
                     inner.frozen = None;
-                    inner.center = Some(match inner.last_turn {
-                        Some(turn) => Center::carried(s.quat, turn, inner.right),
-                        None => Center::at(s.quat, inner.right),
-                    });
                     inner.handoff = false;
-                    inner.recenter = false;
-                } else if inner.recenter || inner.center.is_none() {
-                    inner.center = Some(Center::at(s.quat, inner.right));
-                    inner.recenter = false;
+                }
+                let right = inner.right;
+                if inner.spatial.is_some() {
+                    let (_, turn, _) = inner.spatial_frame.step(s.quat, handoff, right);
+                    let motion = Motion { turn, at: std::time::Instant::now() };
+                    // Its receiver dropped: unsubscribed
+                    if inner.spatial.as_ref().is_some_and(|tx| tx.send(Some(motion)).is_err()) {
+                        inner.spatial = None;
+                    }
                 }
                 let start_ns = *inner.start_ns.get_or_insert(s.t_ns);
-                let (q, angles) = inner.center.expect("set above").relative(s.quat);
-                inner.last_turn = Some(q);
-                let now = std::time::Instant::now();
-                inner.history.push_back((now, q));
-                while inner.history.front().is_some_and(|(t, _)| now.duration_since(*t) > HISTORY) {
-                    inner.history.pop_front();
-                }
-                let accel_head = inner.center.expect("set above").accel_head(s, q);
+                let (center, q, angles) = inner.apps.step(s.quat, handoff, right);
+                let accel_head = center.accel_head(s, q);
                 let mut text: Option<String> = None;
                 inner.clients.retain_mut(|c| {
                     if c.last_ns.is_some_and(|last| s.t_ns.saturating_sub(last) < c.every_ns) {
@@ -537,7 +663,10 @@ impl HeadTracker {
                     c.send(text.as_bytes())
                 });
             }
-            inner.clients.is_empty()
+            if inner.spatial.as_ref().is_some_and(|tx| tx.is_closed()) {
+                inner.spatial = None;
+            }
+            inner.clients.is_empty() && inner.spatial.is_none()
         };
         if stop {
             self.lock().stray_stop = Some(std::time::Instant::now());
@@ -579,17 +708,27 @@ impl HeadTracker {
         }
         let now = std::time::Instant::now();
         inner.frozen = Some(now);
-        let before = inner
-            .history
-            .iter()
-            .rev()
-            .find(|(t, _)| now.duration_since(*t) >= EAR_LAG)
-            .or(inner.history.front())
-            .map(|(_, q)| *q);
-        if before.is_some() {
-            inner.last_turn = before;
-        }
+        inner.apps.hold(now);
+        inner.spatial_frame.hold(now);
         info!("{}: the main AirPod is out of its ear; holding the head's pose", self.address);
+    }
+
+    /// Both AirPods report being in an ear: if the main one was out (and no
+    /// other took over), the same one is back, and its samples go on. The
+    /// hold ends only on this or a handoff: until then the main AirPod's
+    /// samples are a hand's or a desk's, however long the AirPods take to
+    /// switch (11 s on 12-24).
+    pub fn both_in(&self) {
+        let mut inner = self.lock();
+        if inner.frozen.take().is_some() {
+            info!("{}: the main AirPod is back in its ear; its samples go on", self.address);
+        }
+    }
+
+    /// The main AirPod is out and its samples are held (main_out)
+    pub fn holding(&self) -> bool {
+        let inner = self.lock();
+        inner.running && inner.frozen.is_some()
     }
 
     /// This computer was told it lost the audio. Removing the main AirPod
@@ -615,6 +754,8 @@ impl HeadTracker {
     pub async fn end(&self, reason: &str, stop: bool) {
         let (running, clients) = {
             let mut inner = self.lock();
+            // Spatial audio sees its channel close
+            inner.spatial = None;
             (inner.running, std::mem::take(&mut inner.clients))
         };
         if !running && clients.is_empty() {
@@ -638,6 +779,25 @@ impl HeadTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_centering_during_a_hold_beats_the_carry_over() {
+        let turned = about_z(30.0);
+        // Following: the head turned 30° left from straight ahead
+        let mut frame = Frame::default();
+        frame.reset();
+        frame.step([1.0, 0.0, 0.0, 0.0], false, false);
+        let (_, q, _) = frame.step(turned, false, false);
+        assert!((angles(q)[0] - 30.0).abs() < 1e-6);
+        // A handoff carries that turn over to the new bud
+        let mut carried = Frame { recenter: false, center: frame.center, last_turn: frame.last_turn, history: Default::default() };
+        let (_, q, _) = carried.step(about_z(-70.0), true, true);
+        assert!((angles(q)[0] - 30.0).abs() < 0.5, "{:?}", angles(q));
+        // Centered during the hold: the first sample after it is straight ahead
+        frame.recenter = true;
+        let (_, q, _) = frame.step(about_z(-70.0), true, true);
+        assert!(angles(q)[0].abs() < 1e-6, "{:?}", angles(q));
+    }
 
     /// A sample from AirPods Pro 3 (12-20), as received
     const PACKET: &str = "040004001700000010004500088b0110033a3e08101a3a0158bab9df540400000300021e613f63000000000000000000000000000000006210030000001cfe690315051ffe6f031901000080bf01000000";

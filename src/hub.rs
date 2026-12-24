@@ -407,36 +407,71 @@ impl Hub {
             let Some(entry) = devices.get_mut(address) else {
                 return;
             };
+            let tracked = entry.state.spatial_audio == "head-tracked";
             match (want(entry), &entry.spatial) {
-                (Some(model), Some(running)) if running.model == model.name => None,
+                (Some(model), Some(running)) if running.model == model.name => {
+                    running.set_tracked(tracked);
+                    None
+                }
                 _ => entry.spatial.take(),
             }
         };
         if let Some(runner) = stale {
             runner.stop().await;
         }
-        {
+        let (running, tracked) = {
             let mut devices = self.0.devices.lock().await;
-            if let Some(entry) = devices.get_mut(address)
-                && entry.spatial.is_none()
+            let Some(entry) = devices.get_mut(address) else {
+                return;
+            };
+            let tracked = entry.state.spatial_audio == "head-tracked";
+            if entry.spatial.is_none()
                 && let Some(model) = want(entry)
             {
-                entry.spatial = Some(crate::spatial::Runner::start(address, model));
+                entry.spatial = Some(crate::spatial::Runner::start(address, model, self.clone(), tracked));
             }
-        }
-        self.update(address, |s| match &check {
-            Ok(model) => {
-                s.spatial_available = true;
-                s.spatial_reason.clear();
-                s.spatial_model = model.name.to_string();
+            (entry.spatial.is_some(), tracked)
+        };
+        self.update(address, |s| {
+            match &check {
+                Ok(model) => {
+                    s.spatial_available = true;
+                    s.spatial_reason.clear();
+                    s.spatial_model = model.name.to_string();
+                }
+                Err(reason) => {
+                    s.spatial_available = false;
+                    s.spatial_reason = reason.clone();
+                    s.spatial_model.clear();
+                }
             }
-            Err(reason) => {
-                s.spatial_available = false;
-                s.spatial_reason = reason.clone();
-                s.spatial_model.clear();
+            // Head tracked, the filter reports its own state as it goes
+            let live = crate::spatial::STATES[2..].contains(&s.spatial_state.as_str());
+            s.spatial_state = match (running, tracked) {
+                (false, _) => "off",
+                (true, false) => "fixed",
+                (true, true) if live => return,
+                (true, true) => "waiting",
             }
+            .to_string();
         })
         .await;
+    }
+
+    /// Head tracked spatial audio: straight ahead is where the head points
+    /// now. False if it isn't running head tracked.
+    pub async fn spatial_center(&self, address: &str) -> bool {
+        let devices = self.0.devices.lock().await;
+        let Some(entry) = devices.get(address) else {
+            return false;
+        };
+        match &entry.spatial {
+            Some(runner) if entry.state.spatial_audio == "head-tracked" => {
+                runner.center();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Shows the AirPods' own name in BlueZ (and so in every Bluetooth list and

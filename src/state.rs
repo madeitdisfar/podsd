@@ -87,6 +87,8 @@ pub struct DeviceState {
     pub spatial_reason: String,
     /// The head model it uses: "ku100", "kemar" ("" when unavailable)
     pub spatial_model: String,
+    /// What it's doing now (spatial::STATES)
+    pub spatial_state: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +134,7 @@ impl DeviceState {
             address: address.to_string(),
             name: name.to_string(),
             spatial_audio: "off".to_string(),
+            spatial_state: "off".to_string(),
             ..Default::default()
         }
     }
@@ -232,6 +235,7 @@ impl DeviceState {
             ("SpatialAudioAvailable", Prop::B(self.spatial_available)),
             ("SpatialAudioReason", Prop::S(self.spatial_reason.clone())),
             ("SpatialAudioModel", Prop::S(self.spatial_model.clone())),
+            ("SpatialAudioState", Prop::S(self.spatial_state.clone())),
             ("Settings", Prop::Settings(self.settings.clone())),
         ]
     }
