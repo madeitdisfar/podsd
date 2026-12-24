@@ -10,6 +10,7 @@
 //!     "batterySource":"aacp","ear":{"primary":"in-ear","primaryBud":"left","secondary":"in-case","inEar":true},
 //!     "listeningMode":"noise-cancellation","ownsAudio":true,"caseOpen":false,"reconnecting":false,
 //!     "headTracking":false,
+//!     "spatialAudio":{"mode":"off","available":true,"reason":"","model":"ku100"},
 //!     "settings":{"one-bud-anc":false,…}}]}
 //!
 //! battery.case also has "live" (false: the last reading, kept while no bud is
@@ -91,6 +92,9 @@ enum Command {
         #[arg(long, value_name = "HOST:PORT", num_args = 0..=1, default_missing_value = "127.0.0.1:4242")]
         opentrack: Option<String>,
     },
+    /// Spatial audio: off, fixed or head-tracked (saved for these AirPods).
+    /// Without a mode: show it.
+    Spatial { mode: Option<String> },
 }
 
 type Props = HashMap<String, OwnedValue>;
@@ -175,6 +179,14 @@ fn device_json(props: &Props) -> Json {
         // for another device: shells keep showing them as they were
         "reconnecting": get(props, "Reconnecting"),
         "headTracking": get(props, "HeadTrackingActive"),
+        // available: it can run here (else reason says why); model: the
+        // head model it uses, "ku100" or "kemar"
+        "spatialAudio": {
+            "mode": get(props, "SpatialAudio"),
+            "available": get(props, "SpatialAudioAvailable"),
+            "reason": get(props, "SpatialAudioReason"),
+            "model": get(props, "SpatialAudioModel"),
+        },
         "caseOpen": get(props, "CaseOpen"),
         "settings": get(props, "Settings"),
     })
@@ -391,6 +403,18 @@ fn print_status(d: &Json) {
     if let Some(mode) = d["listeningMode"].as_str().filter(|m| !m.is_empty()) {
         println!("  Listening mode: {mode}");
     }
+    if let Some(mode) = d["spatialAudio"]["mode"].as_str().filter(|m| *m != "off" && !m.is_empty()) {
+        println!("  Spatial audio: {}", spatial_line(&d["spatialAudio"], mode));
+    }
+}
+
+/// "fixed (KU100)", or why it can't run
+fn spatial_line(s: &Json, mode: &str) -> String {
+    if s["available"].as_bool() == Some(true) {
+        format!("{mode} ({})", s["model"].as_str().unwrap_or_default().to_uppercase())
+    } else {
+        format!("{mode}, but it can't run here: {}", s["reason"].as_str().unwrap_or("?"))
+    }
 }
 
 fn parse_value(kind: &str, choices: &[String], raw: &str) -> Result<Value<'static>, String> {
@@ -535,6 +559,16 @@ async fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         }
+        Command::Spatial { mode } => match mode {
+            Some(mode) => {
+                call(&conn, path, "SetSpatialAudio", &(mode,)).await?;
+            }
+            None => {
+                let d = device_json(props);
+                let mode = d["spatialAudio"]["mode"].as_str().unwrap_or("off").to_string();
+                println!("{}", spatial_line(&d["spatialAudio"], &mode));
+            }
+        },
         Command::Status { .. } | Command::Watch => unreachable!(),
     }
     Ok(())

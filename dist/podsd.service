@@ -8,6 +8,9 @@ BusName=io.github.madeitdisfar.Podsd
 ExecStart=%h/.local/bin/podsd
 Restart=on-failure
 RestartSec=3
+# Stopping signals podsd alone: it stops its own children (spatial audio's
+# filter) first. Whatever is left after it exits is killed.
+KillMode=mixed
 
 [Install]
 WantedBy=default.target

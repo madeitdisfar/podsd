@@ -940,6 +940,7 @@ dependencies = [
  "env_logger",
  "futures",
  "hex",
+ "libc",
  "libpulse-binding",
  "log",
  "serde",

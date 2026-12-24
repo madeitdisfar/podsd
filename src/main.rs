@@ -11,6 +11,7 @@ mod headtracking;
 mod hub;
 mod media_controller;
 mod settings;
+mod spatial;
 mod state;
 mod switching;
 mod utils;
@@ -119,6 +120,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         "Device ID: {}",
         if apple_id { "Apple's: automatic switching with Apple devices" } else { "not Apple's: no automatic switching" }
     );
+    spatial::stop_leftovers();
     let hub = Hub::new(session.clone(), system.clone(), config.clone(), local_mac, apple_id);
 
     session.object_server().at(ROOT_PATH, ObjectManager).await?;

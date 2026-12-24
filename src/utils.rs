@@ -21,8 +21,13 @@ pub fn get_devices_path() -> PathBuf {
         .join("devices.json")
 }
 
-/// Settings the AirPods never report (settings::UNREPORTED), as last set here:
-/// { address: { key: value } }.
+/// podsd's data folder (~/.local/share/podsd)
+pub fn data_dir() -> PathBuf {
+    xdg_dir("XDG_DATA_HOME", ".local/share").join("podsd")
+}
+
+/// Settings the AirPods never report (settings::UNREPORTED), as last set here,
+/// and podsd's own per-device ones ("spatial-audio"): { address: { key: value } }.
 pub fn get_remembered_path() -> PathBuf {
     xdg_dir("XDG_DATA_HOME", ".local/share")
         .join("podsd")

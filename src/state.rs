@@ -79,6 +79,14 @@ pub struct DeviceState {
     pub reconnecting: bool,
     /// The AirPods' head motion stream runs for a client (headtracking.rs)
     pub head_tracking: bool,
+    /// Spatial audio's mode (spatial::MODES), saved per device; kept while
+    /// disconnected
+    pub spatial_audio: String,
+    /// Spatial audio can run here (spatial::check), else why not
+    pub spatial_available: bool,
+    pub spatial_reason: String,
+    /// The head model it uses: "ku100", "kemar" ("" when unavailable)
+    pub spatial_model: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +131,7 @@ impl DeviceState {
         DeviceState {
             address: address.to_string(),
             name: name.to_string(),
+            spatial_audio: "off".to_string(),
             ..Default::default()
         }
     }
@@ -219,6 +228,10 @@ impl DeviceState {
             ("OtherDevice", Prop::S(self.other_device.clone())),
             ("Reconnecting", Prop::B(self.reconnecting)),
             ("HeadTrackingActive", Prop::B(self.head_tracking)),
+            ("SpatialAudio", Prop::S(self.spatial_audio.clone())),
+            ("SpatialAudioAvailable", Prop::B(self.spatial_available)),
+            ("SpatialAudioReason", Prop::S(self.spatial_reason.clone())),
+            ("SpatialAudioModel", Prop::S(self.spatial_model.clone())),
             ("Settings", Prop::Settings(self.settings.clone())),
         ]
     }

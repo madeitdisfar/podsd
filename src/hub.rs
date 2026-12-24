@@ -109,6 +109,8 @@ struct Entry {
     /// Counts reconnect rounds; the one running, if any
     reconnect_round: u32,
     active_round: Option<u32>,
+    /// Spatial audio's filter, while it runs (Hub::spatial_sync)
+    spatial: Option<crate::spatial::Runner>,
 }
 
 /// Why the AirPods let this computer go, when they expect it back
@@ -356,8 +358,18 @@ impl Hub {
                     reason: None,
                     settled: None,
                     back_from_join: false,
+                    spatial: None,
                 },
             );
+            // Spatial audio's mode, as last set for this pair
+            if let Some(crate::settings::SettingValue::Str(mode)) = crate::utils::load_remembered()
+                .get(address)
+                .and_then(|r| r.get(crate::spatial::SETTING))
+                && crate::spatial::MODES.contains(&mode.as_str())
+                && let Some(entry) = devices.get_mut(address)
+            {
+                entry.state.spatial_audio = mode.clone();
+            }
             // The case's last reading, from an earlier run
             if let Some((level, time)) = crate::utils::load_case_batteries().get(address)
                 && let Some(entry) = devices.get_mut(address)
@@ -375,6 +387,56 @@ impl Hub {
         if let Err(e) = self.0.conn.object_server().at(device_path(address), iface).await {
             warn!("Failed to export {} on D-Bus: {}", address, e);
         }
+        // Whether spatial audio can run here, for clients to show
+        self.spatial_sync(address).await;
+    }
+
+    /// Spatial audio's filter runs while the AirPods are connected and its
+    /// mode is on, if it can run here (spatial::check, which also tells
+    /// clients why not). Called as any of those change.
+    pub async fn spatial_sync(&self, address: &str) {
+        let check = crate::spatial::check().await;
+        let want = |entry: &Entry| match &check {
+            Ok(model) if entry.state.connected && entry.state.spatial_audio != "off" => Some(model.clone()),
+            _ => None,
+        };
+        // One that shouldn't run, or with another head model, stops first:
+        // a new one takes the same names
+        let stale = {
+            let mut devices = self.0.devices.lock().await;
+            let Some(entry) = devices.get_mut(address) else {
+                return;
+            };
+            match (want(entry), &entry.spatial) {
+                (Some(model), Some(running)) if running.model == model.name => None,
+                _ => entry.spatial.take(),
+            }
+        };
+        if let Some(runner) = stale {
+            runner.stop().await;
+        }
+        {
+            let mut devices = self.0.devices.lock().await;
+            if let Some(entry) = devices.get_mut(address)
+                && entry.spatial.is_none()
+                && let Some(model) = want(entry)
+            {
+                entry.spatial = Some(crate::spatial::Runner::start(address, model));
+            }
+        }
+        self.update(address, |s| match &check {
+            Ok(model) => {
+                s.spatial_available = true;
+                s.spatial_reason.clear();
+                s.spatial_model = model.name.to_string();
+            }
+            Err(reason) => {
+                s.spatial_available = false;
+                s.spatial_reason = reason.clone();
+                s.spatial_model.clear();
+            }
+        })
+        .await;
     }
 
     /// Shows the AirPods' own name in BlueZ (and so in every Bluetooth list and
@@ -642,6 +704,9 @@ impl Hub {
             if let Some(session) = entry.session.take() {
                 session.stop().await;
             }
+            if let Some(spatial) = entry.spatial.take() {
+                spatial.stop().await;
+            }
             if let Err(e) = self.0.conn.object_server().remove::<DeviceIface, _>(device_path(address)).await {
                 warn!("Failed to remove {} from D-Bus: {}", address, e);
             }
@@ -749,6 +814,7 @@ impl Hub {
     pub async fn on_connected(&self, address: &str) {
         self.update(address, |s| s.connected = true).await;
         self.attach(address).await;
+        self.spatial_sync(address).await;
     }
 
     /// The AirPods took the control channel but say nothing on it: open a new
@@ -879,6 +945,7 @@ impl Hub {
             s.reconnecting |= end.reconnecting;
         })
         .await;
+        self.spatial_sync(address).await;
         self.after_end(address, end).await;
     }
 
@@ -1019,10 +1086,17 @@ impl Hub {
     }
 
     pub async fn shutdown(&self) {
-        let sessions: Vec<Session> = {
+        let (sessions, filters): (Vec<Session>, Vec<crate::spatial::Runner>) = {
             let mut devices = self.0.devices.lock().await;
-            devices.values_mut().filter_map(|e| e.session.take()).collect()
+            (
+                devices.values_mut().filter_map(|e| e.session.take()).collect(),
+                devices.values_mut().filter_map(|e| e.spatial.take()).collect(),
+            )
         };
+        // Apps go straight to the AirPods again
+        for filter in filters {
+            filter.stop().await;
+        }
         for session in sessions {
             // A head tracking stream outlives podsd unless stopped
             session.head.end("podsd stopped", true).await;
@@ -1143,6 +1217,7 @@ mod tests {
             reason: None,
             settled: None,
             back_from_join: false,
+            spatial: None,
         }
     }
 

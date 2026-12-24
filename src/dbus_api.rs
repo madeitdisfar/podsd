@@ -229,6 +229,25 @@ impl DeviceIface {
     async fn head_tracking_active(&self) -> bool {
         self.st().await.head_tracking
     }
+    /// Spatial audio: "off", "fixed" or "head-tracked" (SetSpatialAudio)
+    #[zbus(property)]
+    async fn spatial_audio(&self) -> String {
+        self.st().await.spatial_audio
+    }
+    /// Spatial audio can run here; if not, SpatialAudioReason says why
+    #[zbus(property)]
+    async fn spatial_audio_available(&self) -> bool {
+        self.st().await.spatial_available
+    }
+    #[zbus(property)]
+    async fn spatial_audio_reason(&self) -> String {
+        self.st().await.spatial_reason
+    }
+    /// The head model it uses: "ku100" or "kemar" ("" when unavailable)
+    #[zbus(property)]
+    async fn spatial_audio_model(&self) -> String {
+        self.st().await.spatial_model
+    }
 
     /// Takes the AirPods over from the other device (Move back, "Use here")
     async fn move_here(&self) -> fdo::Result<()> {
@@ -432,6 +451,30 @@ impl DeviceIface {
         } else {
             Err(fdo::Error::Failed("Head tracking isn't running".into()))
         }
+    }
+
+    /// Spatial audio: "off", "fixed" or "head-tracked". Saved for this pair;
+    /// it runs while they're connected.
+    async fn set_spatial_audio(&self, mode: String) -> fdo::Result<()> {
+        if !crate::spatial::MODES.contains(&mode.as_str()) {
+            return Err(fdo::Error::InvalidArgs(format!(
+                "Unknown spatial audio mode {mode:?}; expected one of {}",
+                crate::spatial::MODES.join(", ")
+            )));
+        }
+        if mode == "head-tracked" {
+            return Err(fdo::Error::Failed("Head tracked spatial audio isn't there yet; \"fixed\" is".into()));
+        }
+        if mode != "off"
+            && let Err(reason) = crate::spatial::check().await
+        {
+            return Err(fdo::Error::Failed(format!("Spatial audio can't run here: {reason}")));
+        }
+        info!("{}: spatial audio -> {}", self.address, mode);
+        crate::utils::remember_setting(&self.address, crate::spatial::SETTING, &SettingValue::Str(mode.clone()));
+        self.hub.update(&self.address, |s| s.spatial_audio = mode).await;
+        self.hub.spatial_sync(&self.address).await;
+        Ok(())
     }
 
     /// Asks BlueZ to connect the AirPods.
