@@ -36,7 +36,7 @@ PipeWire 1.6 + WirePlumber.
 | Stem presses: play / pause, next, previous | The AirPods do it themselves over AVRCP, given `mpris-proxy` (see Install). `stemControl` instead has them report double / triple presses to podsd (`StemPress` signal), which skips tracks itself |
 | Keep the audio codec | Turns a switched-off audio profile back on, preferring AAC |
 | Head tracking | Head orientation and acceleration from the buds' motion sensor, ~100 samples a second, as a stream any client can read. See [Head tracking](#head-tracking) |
-| Spatial audio: Fixed, Head Tracked (WIP) | Stereo as two speakers in front of you in a room, as iOS's Spatialize Stereo, through a PipeWire filter in front of the AirPods; head tracked keeps them in place as you turn. No drift correction yet, and an iPhone also connected can take the head motion away. See [Spatial audio](#spatial-audio-wip) |
+| Spatial audio: Fixed, Head Tracked (WIP) | Stereo as two speakers in front of you in a room, as iOS's Spatialize Stereo, through a PipeWire filter in front of the AirPods; head tracked keeps them in place as you turn, and slowly re-centers where you rest. An iPhone also connected can take the head motion away. See [Spatial audio](#spatial-audio-wip) |
 
 Rows marked "LibrePods' logic" work but haven't been re-tested in every case here.
 
@@ -311,6 +311,10 @@ and `podsctl headtracking` prints the same stream.
   applies at the first sample after. Taking out the other AirPod changes nothing.
 - Straight ahead is where the head is when the stream starts; `CenterHeadTracking()` (or
   `podsctl headtracking --center`) sets it again.
+- The heading (yaw) drifts: the AirPods get it from their gyro alone, and it crept about 3° a
+  minute on AirPods Pro 3 (76° to the left in 30 min, facing a screen). Pitch and roll hold
+  (gravity). The stream gives it as the AirPods do; recenter now and then (opentrack's center
+  key does the same).
 - `rate` caps the samples a client gets; clients with different rates share one stream.
 - The buds stream only while a client holds a descriptor (or head tracked spatial audio
   follows the head): closing it (or exiting) is enough. podsd stops them when the last one goes
@@ -379,13 +383,16 @@ with it.
   when playback starts after more than 10 s without, and on `podsctl spatial center`. It stops
   following 10 s after playback stops; while not following, the sound glides back to straight
   ahead. It has its own straight ahead: `podsctl headtracking --center` doesn't move it.
+- **Drift:** where the head rests for 8 s (within 8°) becomes straight ahead, slowly: about 2° a
+  second, softer at the end (30° in about 20 s once it starts). That takes up the AirPods'
+  heading drift (see [Head tracking](#head-tracking)) while you face the screen, and a turned
+  chair or leaning back; a look elsewhere for a few seconds changes nothing. Moving again stops
+  it.
 - **Main AirPod out:** as in [Head tracking](#head-tracking), the pose is held until the other
   AirPod takes over or the same one is back; after 30 s held, the sound glides to straight ahead
   and follows afresh once the AirPods do (`SpatialAudioState` `holding`).
 
 Work in progress:
-- No drift correction yet: over a long session straight ahead can creep off; `podsctl spatial
-  center` sets it again.
 - With an iPhone also connected, the AirPods can stop sending head motion here after a change of
   main AirPod (see [Head tracking](#head-tracking)); `SpatialAudioState` then reads `waiting`
   while music plays, and the sound stays straight ahead until the iPhone disconnects or the

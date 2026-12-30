@@ -9,12 +9,13 @@
 //! they return.
 //!
 //! Head tracked, `track()` turns the sources against the head's turn from
-//! its own straight ahead (HeadTracker::subscribe), while sound plays here.
+//! its own straight ahead (HeadTracker::subscribe), while sound plays here,
+//! and slowly moves straight ahead to where the head rests (Drift).
 //!
 //! The tone corrections (data/spatial) were measured for exactly this graph:
 //! the head models, the room and the bass crossover below go with them.
 
-use crate::headtracking::{Motion, conj, rotate};
+use crate::headtracking::{Motion, conj, mul, rotate};
 use log::{info, warn};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -516,6 +517,65 @@ async fn apply(node: u32, turn: [f64; 4]) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Where the head rests a while is taken to be straight ahead, slowly: the
+/// AirPods' heading creeps (2.8°/min to the left, measured 12-30: it comes
+/// from their gyro alone) and the listener's posture changes (the chair
+/// turned, leaning back). A look elsewhere for a few seconds changes nothing.
+const SETTLE: Duration = Duration::from_secs(8);
+/// The head rests while it stays this close to where it settled
+const SETTLE_DEG: f64 = 8.0;
+/// Easing speed, slower within EASE_SOFT_DEG of the end (so it lands softly)
+const EASE_DEG_S: f64 = 2.0;
+const EASE_SOFT_DEG: f64 = 5.0;
+
+/// The drift correction on top of the stream's straight ahead (the whole
+/// turn: heading, pitch and roll)
+#[derive(Clone, Copy)]
+struct Drift {
+    /// Where straight ahead has moved to, from the stream's own
+    offset: [f64; 4],
+    /// Where the head settled (it moves along as it eases), and since when
+    rest: Option<([f64; 4], Instant)>,
+}
+
+impl Drift {
+    fn new() -> Self {
+        Drift { offset: IDENTITY, rest: None }
+    }
+
+    /// The head's turn from the corrected straight ahead, for the stream's
+    /// `turn`. Eases only while `live` (motion coming in, no hold); otherwise
+    /// the rest starts over. Returns how far off the head rests as easing
+    /// starts (for the log).
+    fn step(&mut self, turn: [f64; 4], live: bool, now: Instant, dt: f64) -> ([f64; 4], Option<f64>) {
+        let mut started = None;
+        if !live {
+            self.rest = None;
+        } else {
+            match self.rest {
+                Some((at, _)) if angle_between(at, turn) <= SETTLE_DEG => {}
+                _ => self.rest = Some((turn, now)),
+            }
+            if let Some((at, since)) = self.rest
+                && now.duration_since(since) >= SETTLE
+            {
+                let left = angle_between(self.offset, turn);
+                if now.duration_since(since).as_secs_f64() - dt < SETTLE.as_secs_f64() {
+                    started = Some(left);
+                }
+                let step = EASE_DEG_S * dt * (left / EASE_SOFT_DEG).min(1.0);
+                self.offset = toward(self.offset, turn, step);
+                self.rest = Some((toward(at, turn, step), since));
+            }
+        }
+        (mul(conj(self.offset), turn), started)
+    }
+
+    fn pause(&mut self) {
+        self.rest = None;
+    }
+}
+
 /// What the hub asks of a running filter
 #[derive(Clone, Copy, Default)]
 struct Control {
@@ -564,7 +624,8 @@ async fn report(hub: &crate::hub::Hub, address: &str, state: &'static str) {
 
 /// Head tracked: follows the head while sound goes through the filter (and
 /// the AirPods have the audio and are worn), glides back to straight ahead
-/// otherwise. Each start of the head's stream is straight ahead.
+/// otherwise. Each start of the head's stream is straight ahead; from there
+/// it eases to where the head rests (Drift).
 async fn track(hub: crate::hub::Hub, address: String, mut ctl: tokio::sync::watch::Receiver<Control>) -> std::convert::Infallible {
     let name = node_name(&address);
     let mut node: Option<u32> = None;
@@ -584,12 +645,16 @@ async fn track(hub: crate::hub::Hub, address: String, mut ctl: tokio::sync::watc
     let mut hold_since: Option<Instant> = None;
     let mut long_hold = false;
     let mut reported: Option<&'static str> = None;
+    let mut drift = Drift::new();
+    let mut last_tick = Instant::now();
     let mut next_check = Instant::now();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
         let now = Instant::now();
+        let dt = now.duration_since(last_tick).as_secs_f64().min(0.1);
+        last_tick = now;
         // The stream ended (not worn, the audio moved, the link dropped...):
         // the checks below start it again when they can
         if sub.as_ref().is_some_and(|s| s.rx.has_changed().is_err()) {
@@ -626,6 +691,7 @@ async fn track(hub: crate::hub::Hub, address: String, mut ctl: tokio::sync::watc
                             nudge_wait = STALL;
                             fresh_after = None;
                             retry_at = None;
+                            drift = Drift::new();
                             info!("{}: spatial audio follows the head (straight ahead: where it points now)", address);
                         }
                         Err(e) => {
@@ -671,6 +737,7 @@ async fn track(hub: crate::hub::Hub, address: String, mut ctl: tokio::sync::watc
                     s.head.center_spatial();
                 }
                 fresh_after = Some(now);
+                drift = Drift::new();
                 info!("{}: spatial audio: held {} s; straight ahead until the AirPods follow again", address, LONG_HOLD.as_secs());
             }
         } else {
@@ -683,8 +750,14 @@ async fn track(hub: crate::hub::Hub, address: String, mut ctl: tokio::sync::watc
                 && s.head.center_spatial()
             {
                 fresh_after = Some(now);
+                drift = Drift::new();
             }
         }
+        // Following only while the head's motion comes in
+        let moving = sub.as_ref().is_some_and(|s| {
+            let last = s.rx.borrow().map(|m| m.at).unwrap_or(subscribed_at);
+            now.duration_since(last) <= STALL
+        });
         let target = if long_hold && holding {
             None
         } else {
@@ -692,6 +765,19 @@ async fn track(hub: crate::hub::Hub, address: String, mut ctl: tokio::sync::watc
                 .and_then(|s| *s.rx.borrow())
                 .filter(|m| fresh_after.is_none_or(|t| m.at > t))
                 .map(|m| m.turn)
+        };
+        let target = match target {
+            Some(turn) => {
+                let (turn, started) = drift.step(turn, moving && !holding, now, dt);
+                if let Some(off) = started.filter(|&off| off >= 2.0) {
+                    log::debug!("{}: spatial audio: the head rests {:.0}° off straight ahead; easing it there", address, off);
+                }
+                Some(turn)
+            }
+            None => {
+                drift.pause();
+                None
+            }
         };
         // Stale motion after a centering: stay put until the new straight
         // ahead's first sample
@@ -713,11 +799,6 @@ async fn track(hub: crate::hub::Hub, address: String, mut ctl: tokio::sync::watc
                 applied = next;
             }
         }
-        // Following only while the head's motion comes in
-        let moving = sub.as_ref().is_some_and(|s| {
-            let last = s.rx.borrow().map(|m| m.at).unwrap_or(subscribed_at);
-            now.duration_since(last) <= STALL
-        });
         let state = match () {
             _ if !control.tracked => "fixed",
             _ if holding => "holding",
@@ -950,6 +1031,65 @@ mod tests {
         let tilt = about([1.0, 0.0, 0.0], 30.0);
         assert!(close(direction(tilt, 90.0, 0.0), (90.0, -30.0)));
         assert!(close(direction(tilt, 270.0, 0.0), (270.0, 30.0)));
+    }
+
+    /// The head held at `turn` for `secs` seconds, at 30 updates a second
+    fn rest(d: &mut Drift, now: &mut Instant, turn: [f64; 4], secs: f64) -> [f64; 4] {
+        let mut out = IDENTITY;
+        for _ in 0..(secs * 30.0) as usize {
+            *now += Duration::from_millis(33);
+            out = d.step(turn, true, *now, 0.033).0;
+        }
+        out
+    }
+
+    #[test]
+    fn drift_eases_only_where_the_head_rests() {
+        let up = [0.0, 0.0, 1.0];
+        let mut now = Instant::now();
+        // A look aside for 5 s, then back: nothing moves
+        let mut d = Drift::new();
+        rest(&mut d, &mut now, about(up, 30.0), 5.0);
+        assert!(angle_between(rest(&mut d, &mut now, IDENTITY, 5.0), IDENTITY) < 0.01);
+        // Turned 30° for good: straight ahead follows, softly, within ~25 s
+        let mut d = Drift::new();
+        let off = |d: &mut Drift, now: &mut Instant, secs| angle_between(rest(d, now, about(up, 30.0), secs), IDENTITY);
+        assert!((off(&mut d, &mut now, 8.0) - 30.0).abs() < 0.1, "nothing before 8 s");
+        let after_10 = off(&mut d, &mut now, 10.0);
+        assert!((8.0..13.0).contains(&after_10), "2°/s: {after_10}");
+        assert!(off(&mut d, &mut now, 10.0) < 1.5);
+        // Moving away mid-ease stops it, until the head rests again
+        let mut d = Drift::new();
+        rest(&mut d, &mut now, about(up, 30.0), 12.0);
+        let eased = angle_between(d.offset, IDENTITY);
+        rest(&mut d, &mut now, about(up, 60.0), 7.0);
+        assert!((angle_between(d.offset, IDENTITY) - eased).abs() < 0.01);
+        // Not live (a hold, no motion): no easing
+        let mut d = Drift::new();
+        for _ in 0..600 {
+            now += Duration::from_millis(33);
+            d.step(about(up, 30.0), false, now, 0.033);
+        }
+        assert_eq!(d.offset, IDENTITY);
+    }
+
+    #[test]
+    fn drift_keeps_up_with_the_airpods_creep() {
+        // Still, facing the screen, the heading creeping 2.8°/min (12-30) for
+        // 30 min, with a tilt down at the screen: stays within a degree
+        let mut d = Drift::new();
+        let mut now = Instant::now();
+        let mut worst: f64 = 0.0;
+        for i in 0..(30 * 60 * 30) {
+            now += Duration::from_millis(33);
+            let yaw = 2.8 / 60.0 * i as f64 * 0.033;
+            let turn = mul(about([0.0, 0.0, 1.0], yaw), about([0.0, 1.0, 0.0], 5.0));
+            let out = d.step(turn, true, now, 0.033).0;
+            if i > 30 * 30 {
+                worst = worst.max(angle_between(out, IDENTITY));
+            }
+        }
+        assert!(worst < 1.0, "{worst}");
     }
 
     #[test]
