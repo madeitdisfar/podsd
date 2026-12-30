@@ -16,7 +16,7 @@
 
 use crate::bluetooth::aacp::AACPManager;
 use crate::hub::Hub;
-use log::{info, warn};
+use log::{debug, info, warn};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
@@ -431,6 +431,9 @@ struct Inner {
     right: bool,
     /// The next sample comes from a new bud: carry the pose over
     handoff: bool,
+    /// A sample came since the stream started (an announcement before the
+    /// first one is the AirPods setting the stream up, not a handoff)
+    sampled: bool,
     /// The main AirPod is out of its ear: its samples are a hand's, not the
     /// head's, so none go out until the next one takes over
     frozen: Option<std::time::Instant>,
@@ -491,6 +494,7 @@ impl HeadTracker {
             inner.apps.reset();
             inner.spatial_frame.reset();
             inner.handoff = false;
+            inner.sampled = false;
             inner.frozen = None;
             inner.start_ns = None;
         }
@@ -636,6 +640,7 @@ impl HeadTracker {
                 if inner.frozen.is_some() && !inner.handoff {
                     continue;
                 }
+                inner.sampled = true;
                 let handoff = inner.handoff;
                 if handoff {
                     inner.frozen = None;
@@ -678,22 +683,32 @@ impl HeadTracker {
 
     /// The AirPods announced their sensors again: the main AirPod changed, and
     /// the stream with it. Ask again; the new bud's samples carry the pose on.
+    /// Before the first sample it isn't a handoff: the AirPods announce as a
+    /// stream starts right after the audio came here (12-30), and that
+    /// announcement cancels the request too.
     pub async fn on_announce(&self) {
-        let first = {
+        // None: the stream is setting up, Some(first handoff line sent)
+        let handoff = {
             let mut inner = self.lock();
             if !inner.running {
                 return;
             }
-            let first = !inner.handoff;
-            inner.handoff = true;
-            if first {
-                let line = serde_json::json!({ "kind": "handoff", "reason": "main AirPod changed" }).to_string() + "\n";
-                inner.clients.retain_mut(|c| c.send(line.as_bytes()));
+            if inner.sampled {
+                let first = !inner.handoff;
+                inner.handoff = true;
+                if first {
+                    let line = serde_json::json!({ "kind": "handoff", "reason": "main AirPod changed" }).to_string() + "\n";
+                    inner.clients.retain_mut(|c| c.send(line.as_bytes()));
+                }
+                Some(first)
+            } else {
+                None
             }
-            first
         };
-        if first {
-            info!("{}: the AirPods announced their sensors again; asking the new main AirPod", self.address);
+        match handoff {
+            Some(true) => info!("{}: the AirPods announced their sensors again; asking the new main AirPod", self.address),
+            Some(false) => {}
+            None => debug!("{}: the AirPods announced their sensors as the stream started; asking again", self.address),
         }
         self.ask(INTERVAL_US).await;
     }
